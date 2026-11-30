@@ -35,8 +35,8 @@ Issuer/Certificate and retained PVCs remain. The Ledger module waits for
 `Cluster.status.phase=Suspended` before removing its gateway exposure.
 Enabling the Stack clears the suspension request and waits for the original
 members to reach `Running` before applying new Ledger configuration. Ledger v2
-continues to use its existing resource cleanup; a v3 preview Cluster alongside
-v2 is suspended separately. A blocked stop leaves the Ledger Pods running and
+continues to use its existing resource cleanup before waiting for a v3 preview
+Cluster alongside v2 to suspend. A blocked stop leaves the Ledger Pods running and
 reports the safety reason on the Cluster.
 
 Deploy the Ledger v3 CRD and suspension-aware Ledger operator before upgrading

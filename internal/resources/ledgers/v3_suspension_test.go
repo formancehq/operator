@@ -5,9 +5,15 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -59,6 +65,59 @@ func TestDisabledV3LedgerKeepsClusterUntilSuspended(t *testing.T) {
 	require.NoError(t, disableLedger(ctx, stack, options, ledger))
 	got, _, err = getV3Cluster(ctx, stack)
 	require.NoError(t, err)
+	require.Equal(t, "original-id", got.Object["spec"].(map[string]any)["clusterID"])
+}
+
+func TestDisableLedgerCleansV2WhilePreviewSuspensionIsPending(t *testing.T) {
+	previous := ledgerV3ClusterAvailable
+	ledgerV3ClusterAvailable = true
+	t.Cleanup(func() { ledgerV3ClusterAvailable = previous })
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+	require.NoError(t, batchv1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	for _, gvk := range []schema.GroupVersionKind{ledgerV3ClusterGVK, ledgerV3IssuerGVK, ledgerV3CertificateGVK} {
+		scheme.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
+		scheme.AddKnownTypeWithName(gvk.GroupVersion().WithKind(gvk.Kind+"List"), &unstructured.UnstructuredList{})
+	}
+	stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "stack"}, Spec: v1beta1.StackSpec{Disabled: true}}
+	ledger := &v1beta1.Ledger{ObjectMeta: metav1.ObjectMeta{Name: "ledger", UID: "ledger-uid"}, Spec: v1beta1.LedgerSpec{StackDependency: v1beta1.StackDependency{Stack: stack.Name}}}
+	owner := metav1.OwnerReference{APIVersion: "formance.com/v1beta1", Kind: "Ledger", Name: ledger.Name, UID: ledger.UID, Controller: new(true), BlockOwnerDeletion: new(true)}
+	cluster := newV3Cluster()
+	cluster.SetName(stack.Name)
+	cluster.SetNamespace(stack.Name)
+	cluster.Object["spec"] = map[string]any{"clusterID": "original-id", "replicas": int64(3)}
+	objects := []client.Object{
+		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "v2", Namespace: stack.Name, OwnerReferences: []metav1.OwnerReference{owner}}},
+		&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "v2", Namespace: stack.Name, OwnerReferences: []metav1.OwnerReference{owner}}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "v2", Namespace: stack.Name, OwnerReferences: []metav1.OwnerReference{owner}}},
+	}
+	options := &core.ReconcilerOptions[*v1beta1.Ledger]{Owns: map[client.Object][]builder.OwnsOption{
+		&appsv1.Deployment{}: nil, &batchv1.Job{}: nil, &corev1.Service{}: nil,
+		newV3Cluster(): nil, newLedgerV3Resource(ledgerV3IssuerGVK): nil, newLedgerV3Resource(ledgerV3CertificateGVK): nil,
+	}}
+	for _, gvk := range []schema.GroupVersionKind{ledgerV3IssuerGVK, ledgerV3CertificateGVK} {
+		resource := newLedgerV3Resource(gvk)
+		resource.SetName("tls")
+		resource.SetNamespace(stack.Name)
+		resource.SetOwnerReferences([]metav1.OwnerReference{owner})
+		objects = append(objects, resource)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append(objects, cluster)...).Build()
+	ctx := suspensionTestContext{Context: t.Context(), client: c, scheme: scheme}
+
+	require.Error(t, disableLedger(ctx, stack, options, ledger), "preview suspension must still be pending")
+	for _, object := range objects[:3] {
+		err := c.Get(ctx, types.NamespacedName{Name: object.GetName(), Namespace: object.GetNamespace()}, object)
+		require.True(t, apierrors.IsNotFound(err), "%T must be removed before preview suspension: %v", object, err)
+	}
+	for _, object := range objects[3:] {
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: object.GetName(), Namespace: object.GetNamespace()}, object))
+	}
+	got, exists, err := getV3Cluster(ctx, stack)
+	require.NoError(t, err)
+	require.True(t, exists)
 	require.Equal(t, "original-id", got.Object["spec"].(map[string]any)["clusterID"])
 }
 

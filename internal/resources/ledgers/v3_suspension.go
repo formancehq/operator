@@ -31,6 +31,22 @@ func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.Reconci
 	if !exists {
 		return core.RemoveAllModuleOwnedObjects(ctx, ledger, options.Owns)
 	}
+	// Stop v2 workloads and gateways even when the preview Cluster cannot yet
+	// suspend. Only the v3 Cluster and its TLS trust root survive this cleanup.
+	var removable []client.Object
+	for object := range options.Owns {
+		if _, durable := object.(v1beta1.Resource); durable {
+			continue
+		}
+		gvk := object.GetObjectKind().GroupVersionKind()
+		if gvk == ledgerV3ClusterGVK || gvk == ledgerV3IssuerGVK || gvk == ledgerV3CertificateGVK {
+			continue
+		}
+		removable = append(removable, object)
+	}
+	if err := core.DeleteOwnedObjects(ctx, ledger, removable...); err != nil {
+		return err
+	}
 	if !cluster.GetDeletionTimestamp().IsZero() {
 		return core.NewPendingError().WithMessage("Ledger v3 Cluster is deleting; reversible suspension is unavailable")
 	}
@@ -50,21 +66,7 @@ func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.Reconci
 	if phase != "Suspended" || cluster.GetGeneration() != observed {
 		return core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster to suspend")
 	}
-	var removable []client.Object
-	for object := range options.Owns {
-		if _, durable := object.(v1beta1.Resource); durable {
-			continue
-		}
-		gvk := object.GetObjectKind().GroupVersionKind()
-		if gvk == ledgerV3ClusterGVK || gvk == ledgerV3IssuerGVK || gvk == ledgerV3CertificateGVK {
-			continue
-		}
-		removable = append(removable, object)
-	}
-	if len(removable) == 0 {
-		return nil
-	}
-	return core.DeleteOwnedObjects(ctx, ledger, removable...)
+	return nil
 }
 
 func setV3ClusterDisabled(ctx core.Context, cluster *unstructured.Unstructured, disabled bool) error {
