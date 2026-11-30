@@ -41,6 +41,8 @@ continues to use its existing resource cleanup before waiting for a v3 preview
 Cluster alongside v2 to suspend. A blocked stop leaves the Ledger Pods running
 without Gateway exposure and reports the safety reason on the Cluster.
 The Stack operator refuses to suspend or resume a Cluster it does not control.
+If the Ledger v3 Cluster API is unavailable, disabling still removes owned
+workloads and Gateway resources while preserving v3 identity and TLS resources.
 
 Deploy the Ledger v3 CRD and suspension-aware Ledger operator before upgrading
 the Stack operator. Do not roll back either operator while a v3 Cluster is

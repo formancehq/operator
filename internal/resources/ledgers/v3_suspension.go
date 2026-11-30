@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/formancehq/operator/v3/api/formance.com/v1beta1"
@@ -15,14 +16,7 @@ import (
 // is suspended instead of deleted.
 func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.ReconcilerOptions[*v1beta1.Ledger], ledger *v1beta1.Ledger) error {
 	if !ledgerV3ClusterAvailable {
-		version, err := core.GetModuleVersion(ctx, stack, ledger)
-		if err != nil {
-			return err
-		}
-		if isLedgerV3(version) {
-			return core.NewPendingError().WithMessage("Ledger v3 Cluster CRD is unavailable; refusing to delete durable Ledger resources")
-		}
-		return core.RemoveAllModuleOwnedObjects(ctx, ledger, options.Owns)
+		return deleteNonDurableLedgerObjects(ctx, ledger, options.Owns)
 	}
 	cluster, exists, err := getV3Cluster(ctx, stack)
 	if err != nil {
@@ -33,18 +27,7 @@ func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.Reconci
 	}
 	// Stop v2 workloads and gateways even when the preview Cluster cannot yet
 	// suspend. Only the v3 Cluster and its TLS trust root survive this cleanup.
-	var removable []client.Object
-	for object := range options.Owns {
-		if _, durable := object.(v1beta1.Resource); durable {
-			continue
-		}
-		gvk := object.GetObjectKind().GroupVersionKind()
-		if gvk == ledgerV3ClusterGVK || gvk == ledgerV3IssuerGVK || gvk == ledgerV3CertificateGVK {
-			continue
-		}
-		removable = append(removable, object)
-	}
-	if err := core.DeleteOwnedObjects(ctx, ledger, removable...); err != nil {
+	if err := deleteNonDurableLedgerObjects(ctx, ledger, options.Owns); err != nil {
 		return err
 	}
 	if err := requireV3ClusterOwnership(ctx, ledger, cluster); err != nil {
@@ -70,6 +53,21 @@ func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.Reconci
 		return core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster to suspend")
 	}
 	return nil
+}
+
+func deleteNonDurableLedgerObjects(ctx core.Context, ledger *v1beta1.Ledger, owns map[client.Object][]builder.OwnsOption) error {
+	var removable []client.Object
+	for object := range owns {
+		if _, durable := object.(v1beta1.Resource); durable {
+			continue
+		}
+		gvk := object.GetObjectKind().GroupVersionKind()
+		if gvk == ledgerV3ClusterGVK || gvk == ledgerV3IssuerGVK || gvk == ledgerV3CertificateGVK {
+			continue
+		}
+		removable = append(removable, object)
+	}
+	return core.DeleteOwnedObjects(ctx, ledger, removable...)
 }
 
 func setV3ClusterDisabled(ctx core.Context, cluster *unstructured.Unstructured, disabled bool) error {
