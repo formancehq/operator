@@ -38,6 +38,7 @@ members to reach `Running` before applying new Ledger configuration. Ledger v2
 continues to use its existing resource cleanup before waiting for a v3 preview
 Cluster alongside v2 to suspend. A blocked stop leaves the Ledger Pods running and
 reports the safety reason on the Cluster.
+The Stack operator refuses to suspend or resume a Cluster it does not control.
 
 Deploy the Ledger v3 CRD and suspension-aware Ledger operator before upgrading
 the Stack operator. Do not roll back either operator while a v3 Cluster is
