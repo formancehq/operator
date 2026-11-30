@@ -76,6 +76,44 @@ func TestDisableLedgerWithoutClusterCapabilityCleansOnlyDisposableObjects(t *tes
 	}
 }
 
+func TestDisableLedgerWithoutClusterRetainsTLSResources(t *testing.T) {
+	previous := ledgerV3ClusterAvailable
+	ledgerV3ClusterAvailable = true
+	t.Cleanup(func() { ledgerV3ClusterAvailable = previous })
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+	for _, gvk := range []schema.GroupVersionKind{ledgerV3ClusterGVK, ledgerV3IssuerGVK, ledgerV3CertificateGVK} {
+		scheme.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
+		scheme.AddKnownTypeWithName(gvk.GroupVersion().WithKind(gvk.Kind+"List"), &unstructured.UnstructuredList{})
+	}
+	stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "stack", UID: "stack-uid"}, Spec: v1beta1.StackSpec{Disabled: true}}
+	ledger := &v1beta1.Ledger{ObjectMeta: metav1.ObjectMeta{Name: "ledger", UID: "ledger-uid"}, Spec: v1beta1.LedgerSpec{StackDependency: v1beta1.StackDependency{Stack: stack.Name}}}
+	owner := ledgerClusterOwnerReference(ledger)
+	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "v2", Namespace: stack.Name, OwnerReferences: []metav1.OwnerReference{owner}}}
+	objects := []client.Object{deployment}
+	for _, gvk := range []schema.GroupVersionKind{ledgerV3IssuerGVK, ledgerV3CertificateGVK} {
+		resource := newLedgerV3Resource(gvk)
+		resource.SetName("tls")
+		resource.SetNamespace(stack.Name)
+		resource.SetOwnerReferences([]metav1.OwnerReference{owner})
+		objects = append(objects, resource)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+	ctx := suspensionTestContext{Context: t.Context(), client: c, scheme: scheme}
+	options := &core.ReconcilerOptions[*v1beta1.Ledger]{Owns: map[client.Object][]builder.OwnsOption{
+		&appsv1.Deployment{}: nil, newV3Cluster(): nil,
+		newLedgerV3Resource(ledgerV3IssuerGVK): nil, newLedgerV3Resource(ledgerV3CertificateGVK): nil,
+	}}
+
+	require.NoError(t, disableLedger(ctx, stack, options, ledger))
+	err := c.Get(ctx, types.NamespacedName{Name: deployment.Name, Namespace: deployment.Namespace}, &appsv1.Deployment{})
+	require.True(t, apierrors.IsNotFound(err), "v2 Deployment must be removed: %v", err)
+	for _, object := range objects[1:] {
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: object.GetName(), Namespace: object.GetNamespace()}, object), "%T must remain", object)
+	}
+}
+
 func TestDisabledV3LedgerKeepsClusterUntilSuspended(t *testing.T) {
 	previous := ledgerV3ClusterAvailable
 	ledgerV3ClusterAvailable = true

@@ -23,7 +23,7 @@ func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.Reconci
 		return err
 	}
 	if !exists {
-		return core.RemoveAllModuleOwnedObjects(ctx, ledger, options.Owns)
+		return deleteNonDurableLedgerObjects(ctx, ledger, options.Owns)
 	}
 	// Stop v2 workloads and gateways even when the preview Cluster cannot yet
 	// suspend. Only the v3 Cluster and its TLS trust root survive this cleanup.
