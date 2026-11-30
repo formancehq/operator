@@ -106,7 +106,12 @@ func resumeV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Led
 	if err != nil {
 		return false, err
 	}
-	if !disabled && (phase == "" || phase == "Running") {
+	if !disabled && phase == "" {
+		// A new Cluster has no suspension status yet. Do not wait for its
+		// observed generation before the Ledger operator can report one.
+		return false, nil
+	}
+	if !disabled && phase == "Running" {
 		observed, _, err := unstructured.NestedInt64(cluster.Object, "status", "observedGeneration")
 		if err != nil {
 			return false, fmt.Errorf("reading Ledger v3 Cluster observed generation: %w", err)

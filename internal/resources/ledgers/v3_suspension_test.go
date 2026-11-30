@@ -305,6 +305,29 @@ func TestResumeV3ClusterWaitsForObservedGenerationBeforeReleasingPinnedSpec(t *t
 	require.False(t, waiting)
 }
 
+func TestResumeV3ClusterDoesNotGateNewClusterOnObservedGeneration(t *testing.T) {
+	previous := ledgerV3ClusterAvailable
+	ledgerV3ClusterAvailable = true
+	t.Cleanup(func() { ledgerV3ClusterAvailable = previous })
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	scheme.AddKnownTypeWithName(ledgerV3ClusterGVK, &unstructured.Unstructured{})
+	ledger := &v1beta1.Ledger{ObjectMeta: metav1.ObjectMeta{Name: "ledger", UID: "ledger-uid"}}
+	stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "stack"}}
+	cluster := newV3Cluster()
+	cluster.SetName(stack.Name)
+	cluster.SetNamespace(stack.Name)
+	cluster.SetGeneration(1)
+	cluster.SetOwnerReferences([]metav1.OwnerReference{ledgerClusterOwnerReference(ledger)})
+	cluster.Object["spec"] = map[string]any{"disabled": false, "clusterID": "original-id"}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
+	ctx := suspensionTestContext{Context: t.Context(), client: c, scheme: scheme}
+
+	waiting, err := resumeV3Cluster(ctx, stack, ledger, true)
+	require.NoError(t, err)
+	require.False(t, waiting)
+}
+
 func ledgerClusterOwnerReference(ledger *v1beta1.Ledger) metav1.OwnerReference {
 	return metav1.OwnerReference{APIVersion: "formance.com/v1beta1", Kind: "Ledger", Name: ledger.Name, UID: ledger.UID, Controller: new(true), BlockOwnerDeletion: new(true)}
 }
