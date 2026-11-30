@@ -120,7 +120,7 @@ func resumeV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Led
 		return true, core.NewPendingError().WithMessage("waiting for Ledger v3 TLS before restarting retained members")
 	}
 	if err := setV3ClusterDisabled(ctx, cluster, false); err != nil {
-		return true, err
+		return false, err
 	}
 	return true, core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster to resume")
 }

@@ -63,7 +63,11 @@ func reconcileV3Preview(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.
 		return err
 	}
 	if waiting, err := resumeV3Cluster(ctx, stack, ledger, tlsReady); waiting || err != nil {
-		setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "Resuming", "waiting for retained Ledger v3 preview members")
+		if waiting {
+			setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "Resuming", "waiting for retained Ledger v3 preview members")
+		} else {
+			setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "ReconcileFailed", err.Error())
+		}
 		return err
 	}
 	cluster, clusterSpec, err := createOrUpdateV3Cluster(ctx, stack, ledger, version, true, tlsCAHash)

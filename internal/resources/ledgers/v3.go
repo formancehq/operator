@@ -223,7 +223,11 @@ func reconcileV3(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Ledger,
 		return err
 	}
 	if waiting, err := resumeV3Cluster(ctx, stack, ledger, tlsReady); waiting || err != nil {
-		setLedgerV3Condition(ledger, metav1.ConditionFalse, "Resuming", "waiting for retained Ledger v3 members")
+		if waiting {
+			setLedgerV3Condition(ledger, metav1.ConditionFalse, "Resuming", "waiting for retained Ledger v3 members")
+		} else {
+			setLedgerV3Condition(ledger, metav1.ConditionFalse, "ReconcileFailed", err.Error())
+		}
 		return err
 	}
 

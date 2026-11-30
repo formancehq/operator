@@ -2,6 +2,7 @@ package ledgers
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -26,6 +27,15 @@ type suspensionTestContext struct {
 	context.Context
 	client client.Client
 	scheme *runtime.Scheme
+}
+
+type failingPatchClient struct {
+	client.Client
+	err error
+}
+
+func (c failingPatchClient) Patch(context.Context, client.Object, client.Patch, ...client.PatchOption) error {
+	return c.err
 }
 
 func (c suspensionTestContext) GetClient() client.Client    { return c.client }
@@ -230,6 +240,35 @@ func TestResumeV3ClusterOnlyClearsSuspendFlag(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, suspend)
 	require.Equal(t, "original-id", got.Object["spec"].(map[string]any)["clusterID"])
+}
+
+func TestResumeV3ClusterPatchFailureIsNotPending(t *testing.T) {
+	previous := ledgerV3ClusterAvailable
+	ledgerV3ClusterAvailable = true
+	t.Cleanup(func() { ledgerV3ClusterAvailable = previous })
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	scheme.AddKnownTypeWithName(ledgerV3ClusterGVK, &unstructured.Unstructured{})
+	ledger := &v1beta1.Ledger{ObjectMeta: metav1.ObjectMeta{Name: "ledger", UID: "ledger-uid"}}
+	stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "stack"}}
+	cluster := newV3Cluster()
+	cluster.SetName(stack.Name)
+	cluster.SetNamespace(stack.Name)
+	cluster.SetOwnerReferences([]metav1.OwnerReference{ledgerClusterOwnerReference(ledger)})
+	cluster.Object["spec"] = map[string]any{"disabled": true, "clusterID": "original-id"}
+	patchErr := errors.New("patch unavailable")
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
+	ctx := suspensionTestContext{Context: t.Context(), client: failingPatchClient{Client: c, err: patchErr}, scheme: scheme}
+
+	waiting, err := resumeV3Cluster(ctx, stack, ledger, true)
+	require.False(t, waiting)
+	require.ErrorIs(t, err, patchErr)
+	got, exists, err := getV3Cluster(ctx, stack)
+	require.NoError(t, err)
+	require.True(t, exists)
+	disabled, _, err := unstructured.NestedBool(got.Object, "spec", "disabled")
+	require.NoError(t, err)
+	require.True(t, disabled)
 }
 
 func TestResumeV3ClusterWaitsForObservedGenerationBeforeReleasingPinnedSpec(t *testing.T) {
