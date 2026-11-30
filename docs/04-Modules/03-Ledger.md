@@ -31,13 +31,15 @@ spec:
 
 Disabling a Stack with an existing Ledger v3 Cluster requests reversible
 `Cluster.spec.disabled: true`. The Cluster, its generated `clusterID`, TLS
-Issuer/Certificate and retained PVCs remain. The Ledger module waits for
-`Cluster.status.phase=Suspended` before removing its gateway exposure.
+Issuer/Certificate and retained PVCs remain. The Ledger module removes its
+Gateway exposure before requesting suspension, then waits for
+`Cluster.status.phase=Suspended` to finish disabling. Internal access may
+remain available until the Ledger operator establishes its maintenance barrier.
 Enabling the Stack clears the suspension request and waits for the original
 members to reach `Running` before applying new Ledger configuration. Ledger v2
 continues to use its existing resource cleanup before waiting for a v3 preview
-Cluster alongside v2 to suspend. A blocked stop leaves the Ledger Pods running and
-reports the safety reason on the Cluster.
+Cluster alongside v2 to suspend. A blocked stop leaves the Ledger Pods running
+without Gateway exposure and reports the safety reason on the Cluster.
 The Stack operator refuses to suspend or resume a Cluster it does not control.
 
 Deploy the Ledger v3 CRD and suspension-aware Ledger operator before upgrading
