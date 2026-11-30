@@ -36,7 +36,8 @@ Gateway exposure before requesting suspension, then waits for
 `Cluster.status.phase=Suspended` to finish disabling. Internal access may
 remain available until the Ledger operator establishes its maintenance barrier.
 Enabling the Stack clears the suspension request and waits for the original
-members to reach `Running` before applying new Ledger configuration. Ledger v2
+members to reach `Running` at the current Cluster generation before applying
+new Ledger configuration. Ledger v2
 continues to use its existing resource cleanup before waiting for a v3 preview
 Cluster alongside v2 to suspend. A blocked stop leaves the Ledger Pods running
 without Gateway exposure and reports the safety reason on the Cluster.

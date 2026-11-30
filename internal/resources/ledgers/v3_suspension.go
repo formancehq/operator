@@ -107,6 +107,13 @@ func resumeV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Led
 		return false, err
 	}
 	if !disabled && (phase == "" || phase == "Running") {
+		observed, _, err := unstructured.NestedInt64(cluster.Object, "status", "observedGeneration")
+		if err != nil {
+			return false, fmt.Errorf("reading Ledger v3 Cluster observed generation: %w", err)
+		}
+		if observed != cluster.GetGeneration() {
+			return true, core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster to observe the resumed generation")
+		}
 		return false, nil
 	}
 	if !tlsReady {

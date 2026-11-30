@@ -232,6 +232,40 @@ func TestResumeV3ClusterOnlyClearsSuspendFlag(t *testing.T) {
 	require.Equal(t, "original-id", got.Object["spec"].(map[string]any)["clusterID"])
 }
 
+func TestResumeV3ClusterWaitsForObservedGenerationBeforeReleasingPinnedSpec(t *testing.T) {
+	previous := ledgerV3ClusterAvailable
+	ledgerV3ClusterAvailable = true
+	t.Cleanup(func() { ledgerV3ClusterAvailable = previous })
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	scheme.AddKnownTypeWithName(ledgerV3ClusterGVK, &unstructured.Unstructured{})
+	ledger := &v1beta1.Ledger{ObjectMeta: metav1.ObjectMeta{Name: "ledger", UID: "ledger-uid"}}
+	stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "stack"}}
+	cluster := newV3Cluster()
+	cluster.SetName(stack.Name)
+	cluster.SetNamespace(stack.Name)
+	cluster.SetGeneration(4)
+	cluster.SetOwnerReferences([]metav1.OwnerReference{ledgerClusterOwnerReference(ledger)})
+	cluster.Object["spec"] = map[string]any{"disabled": false, "clusterID": "original-id", "image": map[string]any{"tag": "pinned"}}
+	cluster.Object["status"] = map[string]any{"phase": "Running", "observedGeneration": int64(3), "suspension": map[string]any{"phase": "Running"}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
+	ctx := suspensionTestContext{Context: t.Context(), client: c, scheme: scheme}
+
+	waiting, err := resumeV3Cluster(ctx, stack, ledger, true)
+	require.True(t, waiting)
+	require.ErrorContains(t, err, "observe the resumed generation")
+	got, _, err := getV3Cluster(ctx, stack)
+	require.NoError(t, err)
+	require.Equal(t, "pinned", got.Object["spec"].(map[string]any)["image"].(map[string]any)["tag"])
+	require.Equal(t, int64(4), got.GetGeneration())
+
+	got.Object["status"].(map[string]any)["observedGeneration"] = int64(4)
+	require.NoError(t, c.Update(ctx, got))
+	waiting, err = resumeV3Cluster(ctx, stack, ledger, true)
+	require.NoError(t, err)
+	require.False(t, waiting)
+}
+
 func ledgerClusterOwnerReference(ledger *v1beta1.Ledger) metav1.OwnerReference {
 	return metav1.OwnerReference{APIVersion: "formance.com/v1beta1", Kind: "Ledger", Name: ledger.Name, UID: ledger.UID, Controller: new(true), BlockOwnerDeletion: new(true)}
 }
