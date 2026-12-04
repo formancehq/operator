@@ -19,21 +19,18 @@ const ledgerV3ResumePendingAnnotation = "formance.com/ledger-v3-resume-pending"
 // workloads retain their historical cleanup; a concurrent v3 preview Cluster
 // is suspended instead of deleted.
 func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.ReconcilerOptions[*v1beta1.Ledger], ledger *v1beta1.Ledger) error {
+	if err := deleteNonDurableLedgerObjects(ctx, ledger, options.Owns); err != nil {
+		return err
+	}
 	if !ledgerV3ClusterAvailable {
-		return deleteNonDurableLedgerObjects(ctx, ledger, options.Owns)
+		return nil
 	}
 	cluster, exists, err := getV3Cluster(ctx, stack)
 	if err != nil {
 		return err
 	}
 	if !exists {
-		return deleteNonDurableLedgerObjects(ctx, ledger, options.Owns)
-	}
-	// Stop v2 workloads and gateways even when the preview Cluster cannot yet
-	// suspend. Only the v3 Cluster and its TLS trust root survive this cleanup.
-	if err := deleteNonDurableLedgerObjects(ctx, ledger, options.Owns); err != nil {
-		setDisabledLedgerV3Condition(ledger, cluster, "CleanupFailed", err.Error())
-		return err
+		return nil
 	}
 	if err := requireV3ClusterOwnership(ctx, ledger, cluster); err != nil {
 		setDisabledLedgerV3Condition(ledger, cluster, "OwnershipFailed", err.Error())
@@ -101,13 +98,16 @@ func setV3ClusterDisabled(ctx core.Context, cluster *unstructured.Unstructured, 
 	if err := unstructured.SetNestedField(cluster.Object, disabled, "spec", "disabled"); err != nil {
 		return err
 	}
-	if err := ctx.GetClient().Patch(ctx, cluster, client.MergeFrom(before)); err != nil {
+	if err := ctx.GetClient().Patch(ctx, cluster, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return err
 	}
 	// The API server can silently prune this field when the installed CRD is old.
 	persisted := newV3Cluster()
 	if err := ctx.GetAPIReader().Get(ctx, types.NamespacedName{Namespace: cluster.GetNamespace(), Name: cluster.GetName()}, persisted); err != nil {
 		return err
+	}
+	if persisted.GetUID() != before.GetUID() {
+		return fmt.Errorf("Ledger v3 Cluster UID changed while updating suspension")
 	}
 	got, present, err := unstructured.NestedBool(persisted.Object, "spec", "disabled")
 	if err != nil {
@@ -161,10 +161,10 @@ func resumeV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Led
 		annotations := cluster.GetAnnotations()
 		delete(annotations, ledgerV3ResumePendingAnnotation)
 		cluster.SetAnnotations(annotations)
-		if err := ctx.GetClient().Patch(ctx, cluster, client.MergeFrom(before)); err != nil {
+		if err := ctx.GetClient().Patch(ctx, cluster, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 			return false, err
 		}
-		return false, nil
+		return true, core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster resume marker removal to be observed")
 	}
 	if !tlsReady {
 		return true, core.NewPendingError().WithMessage("waiting for Ledger v3 TLS before restarting retained members")
@@ -178,7 +178,7 @@ func resumeV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Led
 		// Persist the marker before lifting disabled so a crash cannot lose the gate.
 		before := cluster.DeepCopy()
 		cluster.SetAnnotations(annotations)
-		if err := ctx.GetClient().Patch(ctx, cluster, client.MergeFrom(before)); err != nil {
+		if err := ctx.GetClient().Patch(ctx, cluster, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 			return false, err
 		}
 	}

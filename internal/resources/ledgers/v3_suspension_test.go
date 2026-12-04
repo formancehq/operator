@@ -335,11 +335,14 @@ func TestResumeV3ClusterWaitsForObservedGenerationBeforeReleasingPinnedSpec(t *t
 	got.Object["status"].(map[string]any)["suspension"] = map[string]any{"phase": ""}
 	require.NoError(t, c.Update(ctx, got))
 	waiting, err = resumeV3Cluster(ctx, stack, ledger, true)
-	require.NoError(t, err)
-	require.False(t, waiting)
+	require.ErrorContains(t, err, "marker removal")
+	require.True(t, waiting)
 	got, _, err = getV3Cluster(ctx, stack)
 	require.NoError(t, err)
 	require.Empty(t, got.GetAnnotations()[ledgerV3ResumePendingAnnotation])
+	waiting, err = resumeV3Cluster(ctx, stack, ledger, true)
+	require.NoError(t, err)
+	require.False(t, waiting)
 }
 
 func TestResumeV3ClusterDoesNotGateOrdinaryRunningUpdate(t *testing.T) {

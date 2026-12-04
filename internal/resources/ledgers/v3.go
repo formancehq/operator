@@ -475,12 +475,12 @@ func createOrUpdateV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1b
 	cluster.SetNamespace(stack.Name)
 	cluster.SetName(stack.Name)
 	_, err = controllerutil.CreateOrUpdate(ctx, ctx.GetClient(), cluster, func() error {
-		_, hasDisabled, err := unstructured.NestedBool(cluster.Object, "spec", "disabled")
+		storedDisabled, hasDisabled, err := unstructured.NestedBool(cluster.Object, "spec", "disabled")
 		if err != nil {
 			return fmt.Errorf("reading Ledger v3 Cluster disabled field: %w", err)
 		}
 		if hasDisabled {
-			desiredSpecMap["disabled"] = false
+			desiredSpecMap["disabled"] = storedDisabled
 		}
 		if err := preserveLedgerV3ClusterID(cluster, desiredSpecMap, desiredSpec.ClusterID); err != nil {
 			return err
