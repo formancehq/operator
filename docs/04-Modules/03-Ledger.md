@@ -48,6 +48,9 @@ Cluster CRD discards `spec.disabled`, reconciliation reports an unsupported CRD
 error and retains the Cluster. A resume marker keeps pending configuration
 changes pinned until the resumed generation is observed; ordinary running
 Cluster updates do not pass through this gate.
+The gate also holds an externally re-enabled Cluster until its original members
+are running. Ordinary reconciliation may re-adopt a Cluster after its Ledger
+owner is recreated; suspension and resume still require the current owner UID.
 If the Ledger v3 Cluster API is unavailable, disabling still removes owned
 workloads and Gateway resources while preserving v3 identity and TLS resources.
 

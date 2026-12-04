@@ -458,10 +458,10 @@ func createOrUpdateV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1b
 	if err != nil {
 		return nil, nil, fmt.Errorf("converting Ledger v3 Cluster spec: %w", err)
 	}
-	// Stack.spec.disabled is the sole Stack-managed suspension source. The
-	// shared configuration may carry a newer disabled field than this module's
-	// pinned Ledger API, so override it in the unstructured representation.
-	desiredSpecMap["disabled"] = false
+	// Stack.spec.disabled is the sole Stack-managed suspension source. Keep
+	// disabled only when the installed CRD retained it on the stored Cluster;
+	// older CRDs prune the field and would otherwise cause an update loop.
+	delete(desiredSpecMap, "disabled")
 	// ResourceRequirements is a value struct in the Ledger API. The
 	// unstructured converter therefore emits an empty resources object even
 	// though the JSON field is tagged omitempty. Remove it when neither the
@@ -475,6 +475,13 @@ func createOrUpdateV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1b
 	cluster.SetNamespace(stack.Name)
 	cluster.SetName(stack.Name)
 	_, err = controllerutil.CreateOrUpdate(ctx, ctx.GetClient(), cluster, func() error {
+		_, hasDisabled, err := unstructured.NestedBool(cluster.Object, "spec", "disabled")
+		if err != nil {
+			return fmt.Errorf("reading Ledger v3 Cluster disabled field: %w", err)
+		}
+		if hasDisabled {
+			desiredSpecMap["disabled"] = false
+		}
 		if err := preserveLedgerV3ClusterID(cluster, desiredSpecMap, desiredSpec.ClusterID); err != nil {
 			return err
 		}
