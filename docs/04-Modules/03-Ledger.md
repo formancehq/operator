@@ -29,6 +29,36 @@ spec:
 
 ## Ledger v3 delegation
 
+Disabling a Stack with an existing Ledger v3 Cluster requests reversible
+`Cluster.spec.disabled: true`. The Cluster, its generated `clusterID`, TLS
+Issuer/Certificate and retained PVCs remain. The Ledger module removes its
+Gateway exposure before requesting suspension, then waits for
+`Cluster.status.phase=Suspended` to finish disabling. Internal access may
+remain available until the Ledger operator establishes its maintenance barrier.
+Enabling the Stack clears the suspension request and waits for the original
+members to reach `Running` at the current Cluster generation before applying
+new Ledger configuration. Ledger v2
+continues to use its existing resource cleanup before waiting for a v3 preview
+Cluster alongside v2 to suspend. A blocked stop leaves the Ledger Pods running
+without Gateway exposure and reports the safety reason on the Cluster.
+The Stack operator refuses to suspend or resume a Cluster it does not control.
+During disable, the Ledger v3 readiness condition reports `Suspending` until
+the Cluster observes its disabled generation, then `Suspended`. If the installed
+Cluster CRD discards `spec.disabled`, reconciliation reports an unsupported CRD
+error and retains the Cluster. A resume marker keeps pending configuration
+changes pinned until the resumed generation is observed; ordinary running
+Cluster updates do not pass through this gate.
+The gate also holds an externally re-enabled Cluster until its original members
+are running. Ordinary reconciliation may re-adopt a Cluster after its Ledger
+owner is recreated; suspension and resume still require the current owner UID.
+If the Ledger v3 Cluster API is unavailable, disabling still removes owned
+workloads and Gateway resources while preserving v3 identity and TLS resources.
+
+Deploy the Ledger v3 CRD and suspension-aware Ledger operator before upgrading
+the Stack operator. Do not roll back either operator while a v3 Cluster is
+suspended. The Ledger operator rejects hostPath storage and PVC deletion
+retention policies for reversible suspension.
+
 When the effective Ledger version is at or after `v3.0.0-0`, the Formance
 Operator delegates Ledger provisioning to the Ledger Operator. It creates a
 `ledger.formance.com/v1alpha1` `Cluster` with the same name and namespace as the
