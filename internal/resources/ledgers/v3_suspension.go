@@ -3,13 +3,17 @@ package ledgers
 import (
 	"fmt"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/formancehq/operator/v3/api/formance.com/v1beta1"
 	"github.com/formancehq/operator/v3/internal/core"
 )
+
+const ledgerV3ResumePendingAnnotation = "formance.com/ledger-v3-resume-pending"
 
 // disableLedger preserves every Ledger v3 identity and TLS resource. Ledger v2
 // workloads retain their historical cleanup; a concurrent v3 preview Cluster
@@ -25,6 +29,7 @@ func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.Reconci
 	if !exists {
 		return deleteNonDurableLedgerObjects(ctx, ledger, options.Owns)
 	}
+	setDisabledLedgerV3Condition(ledger, cluster, "Suspending")
 	// Stop v2 workloads and gateways even when the preview Cluster cannot yet
 	// suspend. Only the v3 Cluster and its TLS trust root survive this cleanup.
 	if err := deleteNonDurableLedgerObjects(ctx, ledger, options.Owns); err != nil {
@@ -52,7 +57,20 @@ func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.Reconci
 	if phase != "Suspended" || cluster.GetGeneration() != observed {
 		return core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster to suspend")
 	}
+	setDisabledLedgerV3Condition(ledger, cluster, "Suspended")
 	return nil
+}
+
+func setDisabledLedgerV3Condition(ledger *v1beta1.Ledger, cluster *unstructured.Unstructured, reason string) {
+	message := "waiting for Ledger v3 Cluster to suspend"
+	if reason == "Suspended" {
+		message = "Ledger v3 Cluster is suspended"
+	}
+	if isLedgerV3Preview(cluster) {
+		setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, reason, message)
+	} else {
+		setLedgerV3Condition(ledger, metav1.ConditionFalse, reason, message)
+	}
 }
 
 func deleteNonDurableLedgerObjects(ctx core.Context, ledger *v1beta1.Ledger, owns map[client.Object][]builder.OwnsOption) error {
@@ -82,7 +100,23 @@ func setV3ClusterDisabled(ctx core.Context, cluster *unstructured.Unstructured, 
 	if err := unstructured.SetNestedField(cluster.Object, disabled, "spec", "disabled"); err != nil {
 		return err
 	}
-	return ctx.GetClient().Patch(ctx, cluster, client.MergeFrom(before))
+	if err := ctx.GetClient().Patch(ctx, cluster, client.MergeFrom(before)); err != nil {
+		return err
+	}
+	// The API server can silently prune this field when the installed CRD is old.
+	persisted := newV3Cluster()
+	if err := ctx.GetAPIReader().Get(ctx, types.NamespacedName{Namespace: cluster.GetNamespace(), Name: cluster.GetName()}, persisted); err != nil {
+		return err
+	}
+	got, present, err := unstructured.NestedBool(persisted.Object, "spec", "disabled")
+	if err != nil {
+		return err
+	}
+	if !present || got != disabled {
+		return fmt.Errorf("installed Ledger Cluster CRD does not support suspension: spec.disabled was not persisted")
+	}
+	cluster.Object = persisted.Object
+	return nil
 }
 
 // resumeV3Cluster keeps the old image, replica count and template pinned
@@ -106,9 +140,7 @@ func resumeV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Led
 	if err != nil {
 		return false, err
 	}
-	if !disabled && phase == "" {
-		// A new Cluster has no suspension status yet. Do not wait for its
-		// observed generation before the Ledger operator can report one.
+	if !disabled && cluster.GetAnnotations()[ledgerV3ResumePendingAnnotation] == "" {
 		return false, nil
 	}
 	if !disabled && phase == "Running" {
@@ -119,10 +151,28 @@ func resumeV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Led
 		if observed != cluster.GetGeneration() {
 			return true, core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster to observe the resumed generation")
 		}
+		before := cluster.DeepCopy()
+		annotations := cluster.GetAnnotations()
+		delete(annotations, ledgerV3ResumePendingAnnotation)
+		cluster.SetAnnotations(annotations)
+		if err := ctx.GetClient().Patch(ctx, cluster, client.MergeFrom(before)); err != nil {
+			return false, err
+		}
 		return false, nil
 	}
 	if !tlsReady {
 		return true, core.NewPendingError().WithMessage("waiting for Ledger v3 TLS before restarting retained members")
+	}
+	annotations := cluster.GetAnnotations()
+	if annotations == nil {
+		annotations = make(map[string]string)
+	}
+	annotations[ledgerV3ResumePendingAnnotation] = "true"
+	// Persist the marker before lifting disabled so a crash cannot lose the gate.
+	before := cluster.DeepCopy()
+	cluster.SetAnnotations(annotations)
+	if err := ctx.GetClient().Patch(ctx, cluster, client.MergeFrom(before)); err != nil {
+		return false, err
 	}
 	if err := setV3ClusterDisabled(ctx, cluster, false); err != nil {
 		return false, err

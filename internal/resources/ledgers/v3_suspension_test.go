@@ -34,6 +34,20 @@ type failingPatchClient struct {
 	err error
 }
 
+type pruningDisabledClient struct{ client.Client }
+
+func (c pruningDisabledClient) Patch(ctx context.Context, object client.Object, patch client.Patch, options ...client.PatchOption) error {
+	if err := c.Client.Patch(ctx, object, patch, options...); err != nil {
+		return err
+	}
+	cluster := newV3Cluster()
+	if err := c.Client.Get(ctx, types.NamespacedName{Namespace: object.GetNamespace(), Name: object.GetName()}, cluster); err != nil {
+		return err
+	}
+	unstructured.RemoveNestedField(cluster.Object, "spec", "disabled")
+	return c.Client.Update(ctx, cluster)
+}
+
 func (c failingPatchClient) Patch(context.Context, client.Object, client.Patch, ...client.PatchOption) error {
 	return c.err
 }
@@ -144,6 +158,7 @@ func TestDisabledV3LedgerKeepsClusterUntilSuspended(t *testing.T) {
 
 	err := disableLedger(ctx, stack, options, ledger)
 	require.Error(t, err)
+	require.Equal(t, "Suspending", ledger.GetConditions().Get(ledgerV3ClusterReadyCondition).Reason)
 	got, exists, err := getV3Cluster(ctx, stack)
 	require.NoError(t, err)
 	require.True(t, exists)
@@ -155,9 +170,26 @@ func TestDisabledV3LedgerKeepsClusterUntilSuspended(t *testing.T) {
 	got.Object["status"] = map[string]any{"phase": "Suspended", "observedGeneration": got.GetGeneration()}
 	require.NoError(t, c.Update(ctx, got))
 	require.NoError(t, disableLedger(ctx, stack, options, ledger))
+	require.Equal(t, "Suspended", ledger.GetConditions().Get(ledgerV3ClusterReadyCondition).Reason)
 	got, _, err = getV3Cluster(ctx, stack)
 	require.NoError(t, err)
 	require.Equal(t, "original-id", got.Object["spec"].(map[string]any)["clusterID"])
+}
+
+func TestDisabledV3LedgerRejectsCRDPruningDisabled(t *testing.T) {
+	previous := ledgerV3ClusterAvailable
+	ledgerV3ClusterAvailable = true
+	t.Cleanup(func() { ledgerV3ClusterAvailable = previous })
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	scheme.AddKnownTypeWithName(ledgerV3ClusterGVK, &unstructured.Unstructured{})
+	cluster := newV3Cluster()
+	cluster.SetName("stack")
+	cluster.SetNamespace("stack")
+	cluster.Object["spec"] = map[string]any{"clusterID": "original-id"}
+	c := pruningDisabledClient{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()}
+	ctx := suspensionTestContext{Context: t.Context(), client: c, scheme: scheme}
+	require.ErrorContains(t, setV3ClusterDisabled(ctx, cluster, true), "CRD does not support suspension")
 }
 
 func TestDisableLedgerCleansV2WhilePreviewSuspensionIsPending(t *testing.T) {
@@ -284,6 +316,7 @@ func TestResumeV3ClusterWaitsForObservedGenerationBeforeReleasingPinnedSpec(t *t
 	cluster.SetName(stack.Name)
 	cluster.SetNamespace(stack.Name)
 	cluster.SetGeneration(4)
+	cluster.SetAnnotations(map[string]string{ledgerV3ResumePendingAnnotation: "true"})
 	cluster.SetOwnerReferences([]metav1.OwnerReference{ledgerClusterOwnerReference(ledger)})
 	cluster.Object["spec"] = map[string]any{"disabled": false, "clusterID": "original-id", "image": map[string]any{"tag": "pinned"}}
 	cluster.Object["status"] = map[string]any{"phase": "Running", "observedGeneration": int64(3), "suspension": map[string]any{"phase": "Running"}}
@@ -301,6 +334,32 @@ func TestResumeV3ClusterWaitsForObservedGenerationBeforeReleasingPinnedSpec(t *t
 	got.Object["status"].(map[string]any)["observedGeneration"] = int64(4)
 	require.NoError(t, c.Update(ctx, got))
 	waiting, err = resumeV3Cluster(ctx, stack, ledger, true)
+	require.NoError(t, err)
+	require.False(t, waiting)
+	got, _, err = getV3Cluster(ctx, stack)
+	require.NoError(t, err)
+	require.Empty(t, got.GetAnnotations()[ledgerV3ResumePendingAnnotation])
+}
+
+func TestResumeV3ClusterDoesNotGateOrdinaryRunningUpdate(t *testing.T) {
+	previous := ledgerV3ClusterAvailable
+	ledgerV3ClusterAvailable = true
+	t.Cleanup(func() { ledgerV3ClusterAvailable = previous })
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	scheme.AddKnownTypeWithName(ledgerV3ClusterGVK, &unstructured.Unstructured{})
+	ledger := &v1beta1.Ledger{ObjectMeta: metav1.ObjectMeta{Name: "ledger", UID: "ledger-uid"}}
+	stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "stack"}}
+	cluster := newV3Cluster()
+	cluster.SetName(stack.Name)
+	cluster.SetNamespace(stack.Name)
+	cluster.SetGeneration(4)
+	cluster.SetOwnerReferences([]metav1.OwnerReference{ledgerClusterOwnerReference(ledger)})
+	cluster.Object["spec"] = map[string]any{"disabled": false}
+	cluster.Object["status"] = map[string]any{"phase": "Running", "observedGeneration": int64(3), "suspension": map[string]any{"phase": "Running"}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
+	ctx := suspensionTestContext{Context: t.Context(), client: c, scheme: scheme}
+	waiting, err := resumeV3Cluster(ctx, stack, ledger, true)
 	require.NoError(t, err)
 	require.False(t, waiting)
 }
