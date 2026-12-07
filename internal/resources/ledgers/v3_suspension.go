@@ -3,6 +3,7 @@ package ledgers
 import (
 	"fmt"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -42,6 +43,10 @@ func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.Reconci
 		return err
 	}
 	if err := setV3ClusterDisabled(ctx, cluster, true); err != nil {
+		if apierrors.IsConflict(err) {
+			setDisabledLedgerV3Condition(ledger, cluster, "Suspending", "waiting for a concurrent Ledger v3 Cluster update")
+			return core.NewPendingError().WithMessage("waiting for a concurrent Ledger v3 Cluster update")
+		}
 		setDisabledLedgerV3Condition(ledger, cluster, "SuspensionRequestFailed", err.Error())
 		return err
 	}
@@ -162,6 +167,9 @@ func resumeV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Led
 		delete(annotations, ledgerV3ResumePendingAnnotation)
 		cluster.SetAnnotations(annotations)
 		if err := ctx.GetClient().Patch(ctx, cluster, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			if apierrors.IsConflict(err) {
+				return true, core.NewPendingError().WithMessage("waiting for a concurrent Ledger v3 Cluster update")
+			}
 			return false, err
 		}
 		return true, core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster resume marker removal to be observed")
@@ -179,10 +187,16 @@ func resumeV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Led
 		before := cluster.DeepCopy()
 		cluster.SetAnnotations(annotations)
 		if err := ctx.GetClient().Patch(ctx, cluster, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			if apierrors.IsConflict(err) {
+				return true, core.NewPendingError().WithMessage("waiting for a concurrent Ledger v3 Cluster update")
+			}
 			return false, err
 		}
 	}
 	if err := setV3ClusterDisabled(ctx, cluster, false); err != nil {
+		if apierrors.IsConflict(err) {
+			return true, core.NewPendingError().WithMessage("waiting for a concurrent Ledger v3 Cluster update")
+		}
 		return false, err
 	}
 	return true, core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster to resume")
