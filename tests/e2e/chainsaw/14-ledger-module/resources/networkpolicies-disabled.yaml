@@ -1,0 +1,9 @@
+apiVersion: formance.com/v1beta1
+kind: Settings
+metadata:
+  name: chainsaw-ledger-networkpolicies
+spec:
+  stacks:
+    - chainsaw-ledger
+  key: networkpolicies.enabled
+  value: "false"

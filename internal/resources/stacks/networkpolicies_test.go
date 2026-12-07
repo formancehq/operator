@@ -5,9 +5,11 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -38,6 +40,11 @@ func newNetworkPolicyMockContext(t *testing.T, objects ...client.Object) core.Co
 	kubernetesClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(objects...).
+		// The manager indexes every stack dependent on "stack"; the fake client
+		// needs the same index to resolve the Stack's Ledger.
+		WithIndex(&v1beta1.Ledger{}, "stack", func(object client.Object) []string {
+			return []string{object.(*v1beta1.Ledger).Spec.Stack}
+		}).
 		Build()
 	return &networkPolicyMockContext{
 		Context: context.Background(),
@@ -105,7 +112,7 @@ func TestNetworkPolicies_UpgradeAndDisable(t *testing.T) {
 			var objects []client.Object
 			// Include every historical rule, the existing unrestricted Gateway rule,
 			// and the new local rule to cover both upgrade and disable reconciliation.
-			names := append([]string{"allow-same-namespace", "allow-gateway-ingress"}, historicalNames...)
+			names := append([]string{"allow-same-namespace", "allow-gateway-ingress", ledgerWorkerNetworkPolicyName}, historicalNames...)
 			for _, name := range names {
 				objects = append(objects, &networkingv1.NetworkPolicy{
 					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: stack.Name},
@@ -147,4 +154,106 @@ func TestNetworkPolicies_UpgradeAndDisable(t *testing.T) {
 			require.Equal(t, otherStack.Spec, loadNetworkPolicy(t, ctx, otherStack.Namespace, otherStack.Name).Spec)
 		})
 	}
+}
+
+func newLedger(stackName string) *v1beta1.Ledger {
+	return &v1beta1.Ledger{
+		ObjectMeta: metav1.ObjectMeta{Name: stackName + "-ledger"},
+		Spec: v1beta1.LedgerSpec{
+			StackDependency: v1beta1.StackDependency{Stack: stackName},
+		},
+	}
+}
+
+// selects reports whether a policy pod selector matches a pod with these labels.
+func selects(t *testing.T, selector metav1.LabelSelector, podLabels map[string]string) bool {
+	t.Helper()
+	s, err := metav1.LabelSelectorAsSelector(&selector)
+	require.NoError(t, err)
+	return s.Matches(labels.Set(podLabels))
+}
+
+func TestCreateNetworkPolicies_RestrictsLedgerWorkerGRPC(t *testing.T) {
+	stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "test-stack", UID: "stack-uid"}}
+	// A Ledger of another Stack must not change this Stack's policies.
+	otherLedger := newLedger("other-stack")
+	ctx := newNetworkPolicyMockContext(t, newLedger(stack.Name), otherLedger)
+	require.NoError(t, createNetworkPolicies(ctx, stack))
+
+	worker := map[string]string{"app.kubernetes.io/name": "ledger-worker"}
+	api := map[string]string{"app.kubernetes.io/name": "ledger"}
+	gateway := map[string]string{"app.kubernetes.io/name": "gateway"}
+	preview := map[string]string{"app.kubernetes.io/name": "ledger-v3-preview"}
+	unlabeled := map[string]string{}
+
+	// The local rule must stop selecting the worker, or its allow-all ingress
+	// from the namespace would still apply: NetworkPolicies are additive.
+	local := loadNetworkPolicy(t, ctx, stack.Name, "allow-same-namespace")
+	require.False(t, selects(t, local.Spec.PodSelector, worker))
+	for _, pod := range []map[string]string{api, gateway, preview, unlabeled} {
+		require.True(t, selects(t, local.Spec.PodSelector, pod), "pod %v left without the local rule", pod)
+	}
+	require.Equal(t, []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{}}}, local.Spec.Ingress[0].From)
+	require.True(t, metav1.IsControlledBy(local, stack))
+
+	np := loadNetworkPolicy(t, ctx, stack.Name, ledgerWorkerNetworkPolicyName)
+	require.True(t, metav1.IsControlledBy(np, stack))
+	require.Equal(t, []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}, np.Spec.PolicyTypes)
+	require.Empty(t, np.Spec.Egress)
+	require.True(t, selects(t, np.Spec.PodSelector, worker))
+	for _, pod := range []map[string]string{api, gateway, preview, unlabeled} {
+		require.False(t, selects(t, np.Spec.PodSelector, pod), "worker rule selects pod %v", pod)
+	}
+	require.Len(t, np.Spec.Ingress, 1)
+	require.Len(t, np.Spec.Ingress[0].Ports, 1)
+	require.Equal(t, corev1.ProtocolTCP, *np.Spec.Ingress[0].Ports[0].Protocol)
+	require.Equal(t, 8081, np.Spec.Ingress[0].Ports[0].Port.IntValue())
+	require.Len(t, np.Spec.Ingress[0].From, 1)
+	peer := np.Spec.Ingress[0].From[0]
+	// Only Ledger API pods of the same namespace: no namespace selector, no IP block.
+	require.Nil(t, peer.NamespaceSelector)
+	require.Nil(t, peer.IPBlock)
+	require.NotNil(t, peer.PodSelector)
+	require.True(t, selects(t, *peer.PodSelector, api))
+	for _, pod := range []map[string]string{worker, gateway, preview, unlabeled} {
+		require.False(t, selects(t, *peer.PodSelector, pod), "worker rule admits pod %v", pod)
+	}
+
+	policies := &networkingv1.NetworkPolicyList{}
+	require.NoError(t, ctx.GetClient().List(ctx, policies, client.InNamespace(stack.Name)))
+	require.Len(t, policies.Items, 3)
+	require.NoError(t, createNetworkPolicies(ctx, stack))
+	require.NoError(t, ctx.GetClient().List(ctx, policies, client.InNamespace(stack.Name)))
+	require.Len(t, policies.Items, 3)
+}
+
+func TestCreateNetworkPolicies_LedgerWorkerRuleFollowsLedger(t *testing.T) {
+	stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "test-stack", UID: "stack-uid"}}
+	ctx := newNetworkPolicyMockContext(t)
+	require.NoError(t, createNetworkPolicies(ctx, stack))
+	err := ctx.GetClient().Get(ctx, types.NamespacedName{Namespace: stack.Name, Name: ledgerWorkerNetworkPolicyName}, &networkingv1.NetworkPolicy{})
+	require.True(t, apierrors.IsNotFound(err), "worker rule created without a Ledger: %v", err)
+
+	ledger := newLedger(stack.Name)
+	ledger.Finalizers = []string{"formance.com/test"}
+	require.NoError(t, ctx.GetClient().Create(ctx, ledger))
+	require.NoError(t, createNetworkPolicies(ctx, stack))
+	loadNetworkPolicy(t, ctx, stack.Name, ledgerWorkerNetworkPolicyName)
+	local := loadNetworkPolicy(t, ctx, stack.Name, "allow-same-namespace")
+	require.False(t, selects(t, local.Spec.PodSelector, map[string]string{"app.kubernetes.io/name": "ledger-worker"}))
+
+	// The worker may still run while the Ledger is being deleted.
+	require.NoError(t, ctx.GetClient().Delete(ctx, ledger))
+	require.NoError(t, createNetworkPolicies(ctx, stack))
+	loadNetworkPolicy(t, ctx, stack.Name, ledgerWorkerNetworkPolicyName)
+
+	// Removing the Ledger restores the original local rule and drops the worker rule.
+	require.NoError(t, ctx.GetClient().Get(ctx, types.NamespacedName{Name: ledger.Name}, ledger))
+	ledger.Finalizers = nil
+	require.NoError(t, ctx.GetClient().Update(ctx, ledger))
+	require.NoError(t, createNetworkPolicies(ctx, stack))
+	err = ctx.GetClient().Get(ctx, types.NamespacedName{Namespace: stack.Name, Name: ledgerWorkerNetworkPolicyName}, &networkingv1.NetworkPolicy{})
+	require.True(t, apierrors.IsNotFound(err), "worker rule remains after the Ledger is removed: %v", err)
+	local = loadNetworkPolicy(t, ctx, stack.Name, "allow-same-namespace")
+	require.Equal(t, metav1.LabelSelector{}, local.Spec.PodSelector)
 }

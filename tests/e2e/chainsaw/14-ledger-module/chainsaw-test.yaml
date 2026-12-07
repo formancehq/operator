@@ -108,6 +108,25 @@ spec:
         - script:
             timeout: 2m
             content: ../../scripts/dump-diagnostics.sh ledger-module
+    - name: ledger-worker-networkpolicy
+      try:
+        - apply:
+            file: resources/networkpolicies-enabled.yaml
+        - assert:
+            file: asserts/networkpolicies.yaml
+        - apply:
+            file: resources/networkpolicies-disabled.yaml
+        - script:
+            timeout: 2m
+            content: |
+              set -eu
+              kubectl wait --for=delete networkpolicy/allow-ledger-worker-grpc -n chainsaw-ledger --timeout=2m
+              kubectl wait --for=delete networkpolicy/allow-same-namespace -n chainsaw-ledger --timeout=2m
+              kubectl wait --for=delete networkpolicy/allow-gateway-ingress -n chainsaw-ledger --timeout=2m
+      catch:
+        - script:
+            timeout: 2m
+            content: ../../scripts/dump-diagnostics.sh ledger-worker-networkpolicy
     - name: cleanup-broker-finalizer
       try:
         - script:

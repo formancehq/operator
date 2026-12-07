@@ -222,3 +222,16 @@ Available fields:
 - `push-retry-period`: Retry period for failed pushes
 - `sync-period`: Synchronization period
 - `logs-page-size`: Number of logs per page
+
+### Worker gRPC network access
+
+The worker runs an unauthenticated gRPC Replication service on TCP port `8081`. The Ledger API calls it at `ledger-worker.<stack>:8081` when `ledger.experimental-exporters` is enabled. The worker binary listens on this port even when the setting is disabled and no `ledger-worker` Service exists.
+
+When `networkpolicies.enabled` is `true` and the Stack has a Ledger, the Operator restricts ingress to the worker:
+
+- The `allow-same-namespace` policy excludes pods labeled `app.kubernetes.io/name: ledger-worker`.
+- The `allow-ledger-worker-grpc` policy allows ingress to these pods only from Ledger API pods (`app.kubernetes.io/name: ledger`) in the same namespace, on TCP port `8081`.
+
+The worker has no other inbound port: it pushes telemetry over OTLP and has no probes. Other pods in the Stack namespace, including the Gateway and a Ledger v3 preview, cannot reach the worker.
+
+This is a network mitigation only. The gRPC service has no application authentication. The isolation applies only when `networkpolicies.enabled` is `true` and the cluster CNI enforces NetworkPolicies. Without them, every pod that can reach the worker pod IP can call the service. Restrict that access with your own NetworkPolicies, or enable `networkpolicies.enabled` (see [Settings](../09-Configuration%20reference/01-Settings.md)).

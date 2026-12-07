@@ -120,6 +120,82 @@ var _ = Describe("NetworkPolicyController", func() {
 			})
 		})
 
+		Context("With networkpolicies.enabled=true and a Ledger", func() {
+			var (
+				enabledSetting *v1beta1.Settings
+				ledger         *v1beta1.Ledger
+			)
+			JustBeforeEach(func() {
+				enabledSetting = settings.New(uuid.NewString(), "networkpolicies.enabled", "true", stack.Name)
+				Expect(Create(enabledSetting)).To(Succeed())
+				ledger = &v1beta1.Ledger{
+					ObjectMeta: RandObjectMeta(),
+					Spec: v1beta1.LedgerSpec{
+						StackDependency: v1beta1.StackDependency{Stack: stack.Name},
+					},
+				}
+				Expect(Create(ledger)).To(Succeed())
+			})
+			AfterEach(func() {
+				if ledger != nil {
+					Expect(Delete(ledger)).To(Succeed())
+				}
+				Expect(Delete(enabledSetting)).To(Succeed())
+			})
+
+			It("Should restrict the Ledger worker gRPC port to the Ledger API", func() {
+				Eventually(func(g Gomega) {
+					npList := &networkingv1.NetworkPolicyList{}
+					g.Expect(List(npList, client.InNamespace(stack.Name))).To(Succeed())
+					g.Expect(npList.Items).To(HaveLen(3))
+
+					local := &networkingv1.NetworkPolicy{}
+					g.Expect(LoadResource(stack.Name, "allow-same-namespace", local)).To(Succeed())
+					g.Expect(local.Spec.PodSelector).To(Equal(metav1.LabelSelector{
+						MatchExpressions: []metav1.LabelSelectorRequirement{{
+							Key:      "app.kubernetes.io/name",
+							Operator: metav1.LabelSelectorOpNotIn,
+							Values:   []string{"ledger-worker"},
+						}},
+					}))
+
+					worker := &networkingv1.NetworkPolicy{}
+					g.Expect(LoadResource(stack.Name, "allow-ledger-worker-grpc", worker)).To(Succeed())
+					g.Expect(worker).To(BeControlledBy(stack))
+					g.Expect(worker.Spec.PodSelector).To(Equal(metav1.LabelSelector{
+						MatchLabels: map[string]string{"app.kubernetes.io/name": "ledger-worker"},
+					}))
+					g.Expect(worker.Spec.PolicyTypes).To(Equal([]networkingv1.PolicyType{networkingv1.PolicyTypeIngress}))
+					g.Expect(worker.Spec.Ingress).To(HaveLen(1))
+					g.Expect(worker.Spec.Ingress[0].From).To(Equal([]networkingv1.NetworkPolicyPeer{{
+						PodSelector: &metav1.LabelSelector{
+							MatchLabels: map[string]string{"app.kubernetes.io/name": "ledger"},
+						},
+					}}))
+					g.Expect(worker.Spec.Ingress[0].Ports).To(HaveLen(1))
+					protocol := corev1.ProtocolTCP
+					g.Expect(worker.Spec.Ingress[0].Ports[0].Protocol).To(Equal(&protocol))
+					g.Expect(worker.Spec.Ingress[0].Ports[0].Port.IntValue()).To(Equal(8081))
+				}).Should(Succeed())
+			})
+
+			It("Should restore the local rule when the Ledger is removed", func() {
+				Eventually(func() error {
+					return LoadResource(stack.Name, "allow-ledger-worker-grpc", &networkingv1.NetworkPolicy{})
+				}).Should(Succeed())
+
+				Expect(Delete(ledger)).To(Succeed())
+				ledger = nil
+
+				Eventually(func(g Gomega) {
+					g.Expect(LoadResource(stack.Name, "allow-ledger-worker-grpc", &networkingv1.NetworkPolicy{})).NotTo(Succeed())
+					local := &networkingv1.NetworkPolicy{}
+					g.Expect(LoadResource(stack.Name, "allow-same-namespace", local)).To(Succeed())
+					g.Expect(local.Spec.PodSelector).To(Equal(metav1.LabelSelector{}))
+				}).Should(Succeed())
+			})
+		})
+
 		Context("With wildcard networkpolicies.enabled=true", func() {
 			var enabledSetting *v1beta1.Settings
 			JustBeforeEach(func() {
