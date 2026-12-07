@@ -9,6 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 
 	"github.com/formancehq/operator/v3/api/formance.com/v1beta1"
 	"github.com/formancehq/operator/v3/internal/core"
@@ -33,9 +34,14 @@ func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.Reconci
 	if !exists {
 		return nil
 	}
-	if err := requireV3ClusterOwnership(ctx, ledger, cluster); err != nil {
+	readopted, err := ensureV3ClusterOwnership(ctx, ledger, cluster)
+	if err != nil {
 		setDisabledLedgerV3Condition(ledger, cluster, "OwnershipFailed", err.Error())
 		return err
+	}
+	if readopted {
+		setDisabledLedgerV3Condition(ledger, cluster, "Suspending", "waiting for Ledger v3 Cluster owner re-adoption")
+		return core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster owner re-adoption")
 	}
 	if !cluster.GetDeletionTimestamp().IsZero() {
 		err := core.NewPendingError().WithMessage("Ledger v3 Cluster is deleting; reversible suspension is unavailable")
@@ -147,8 +153,12 @@ func resumeV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Led
 	if !disabled && !marked && (phase == "" || phase == "Running") {
 		return false, nil
 	}
-	if err := requireV3ClusterOwnership(ctx, ledger, cluster); err != nil {
+	readopted, err := ensureV3ClusterOwnership(ctx, ledger, cluster)
+	if err != nil {
 		return false, err
+	}
+	if readopted {
+		return true, core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster owner re-adoption")
 	}
 	clusterPhase, _, err := unstructured.NestedString(cluster.Object, "status", "phase")
 	if err != nil {
@@ -202,13 +212,39 @@ func resumeV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Led
 	return true, core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster to resume")
 }
 
-func requireV3ClusterOwnership(ctx core.Context, ledger *v1beta1.Ledger, cluster *unstructured.Unstructured) error {
+// ensureV3ClusterOwnership re-adopts only a Cluster previously controlled by
+// the same Ledger name. A new reconcile must observe the patched owner before
+// any suspension transition can proceed.
+func ensureV3ClusterOwnership(ctx core.Context, ledger *v1beta1.Ledger, cluster *unstructured.Unstructured) (bool, error) {
 	owned, err := core.HasControllerReference(ctx, ledger, cluster)
 	if err != nil {
-		return fmt.Errorf("checking Ledger v3 Cluster ownership: %w", err)
+		return false, fmt.Errorf("checking Ledger v3 Cluster ownership: %w", err)
 	}
-	if !owned {
-		return fmt.Errorf("Ledger v3 Cluster %s/%s is not controlled by Ledger %s", cluster.GetNamespace(), cluster.GetName(), ledger.GetName())
+	if owned {
+		return false, nil
 	}
-	return nil
+	gvk, err := apiutil.GVKForObject(ledger, ctx.GetScheme())
+	if err != nil {
+		return false, err
+	}
+	controller := metav1.GetControllerOf(cluster)
+	if controller == nil || controller.APIVersion != gvk.GroupVersion().String() || controller.Kind != gvk.Kind || controller.Name != ledger.GetName() || controller.BlockOwnerDeletion == nil || !*controller.BlockOwnerDeletion {
+		return false, fmt.Errorf("Ledger v3 Cluster %s/%s is not controlled by Ledger %s", cluster.GetNamespace(), cluster.GetName(), ledger.GetName())
+	}
+	before := cluster.DeepCopy()
+	references := cluster.GetOwnerReferences()
+	for i := range references {
+		if references[i].Controller != nil && *references[i].Controller {
+			references[i].UID = ledger.GetUID()
+			break
+		}
+	}
+	cluster.SetOwnerReferences(references)
+	if err := ctx.GetClient().Patch(ctx, cluster, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		if apierrors.IsConflict(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	return true, nil
 }

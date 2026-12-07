@@ -390,6 +390,48 @@ func TestResumeV3ClusterAllowsOrdinaryOwnerReadoption(t *testing.T) {
 	require.False(t, waiting)
 }
 
+func TestResumeV3ClusterReadoptsSuspendedClusterAfterLedgerRecreation(t *testing.T) {
+	previous := ledgerV3ClusterAvailable
+	ledgerV3ClusterAvailable = true
+	t.Cleanup(func() { ledgerV3ClusterAvailable = previous })
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	scheme.AddKnownTypeWithName(ledgerV3ClusterGVK, &unstructured.Unstructured{})
+	ledger := &v1beta1.Ledger{ObjectMeta: metav1.ObjectMeta{Name: "ledger", UID: "new-uid"}}
+	stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "stack"}}
+	cluster := newV3Cluster()
+	cluster.SetName(stack.Name)
+	cluster.SetNamespace(stack.Name)
+	cluster.SetUID("retained-cluster-uid")
+	cluster.SetOwnerReferences([]metav1.OwnerReference{ledgerClusterOwnerReference(&v1beta1.Ledger{ObjectMeta: metav1.ObjectMeta{Name: ledger.Name, UID: "old-uid"}})})
+	cluster.Object["spec"] = map[string]any{"disabled": true, "clusterID": "original-id"}
+	cluster.Object["status"] = map[string]any{"phase": "Suspended", "suspension": map[string]any{"phase": "Suspended"}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
+	ctx := suspensionTestContext{Context: t.Context(), client: c, scheme: scheme}
+
+	waiting, err := resumeV3Cluster(ctx, stack, ledger, true)
+	require.True(t, waiting)
+	require.ErrorContains(t, err, "owner re-adoption")
+	got, exists, err := getV3Cluster(ctx, stack)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, types.UID("retained-cluster-uid"), got.GetUID())
+	require.Equal(t, types.UID("new-uid"), metav1.GetControllerOf(got).UID)
+	require.Equal(t, "original-id", got.Object["spec"].(map[string]any)["clusterID"])
+
+	waiting, err = resumeV3Cluster(ctx, stack, ledger, true)
+	require.True(t, waiting)
+	require.ErrorContains(t, err, "to resume")
+	got, exists, err = getV3Cluster(ctx, stack)
+	require.NoError(t, err)
+	require.True(t, exists)
+	disabled, _, err := unstructured.NestedBool(got.Object, "spec", "disabled")
+	require.NoError(t, err)
+	require.False(t, disabled)
+	require.Equal(t, types.UID("retained-cluster-uid"), got.GetUID())
+	require.Equal(t, "original-id", got.Object["spec"].(map[string]any)["clusterID"])
+}
+
 func TestResumeV3ClusterGatesExternallyEnabledSuspendedCluster(t *testing.T) {
 	previous := ledgerV3ClusterAvailable
 	ledgerV3ClusterAvailable = true
