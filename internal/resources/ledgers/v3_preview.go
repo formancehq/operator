@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	ledgerv1alpha1 "github.com/formancehq/ledger/misc/operator/api/v1alpha1"
 	"github.com/formancehq/operator/v3/api/formance.com/v1beta1"
 	"github.com/formancehq/operator/v3/internal/core"
 	"github.com/formancehq/operator/v3/internal/resources/gatewaygrpcapis"
@@ -52,54 +53,25 @@ func ledgerV3PreviewVersion(ctx core.Context, stack *v1beta1.Stack) (string, err
 }
 
 func reconcileV3Preview(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Ledger, version string) error {
-	// Keep the v2 route available even when preview reconciliation fails.
-	if err := gatewayhttpapis.Create(ctx, ledger,
-		gatewayhttpapis.WithHealthCheckEndpoint("_healthcheck"),
-		gatewayhttpapis.WithRules(gatewayhttpapis.RuleSecured()),
-	); err != nil {
-		setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "GatewayReconcileFailed", err.Error())
-		return err
-	}
-	if !ledgerV3ClusterAvailable {
-		setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "OperatorUnavailable", "Ledger v3 Cluster CRD is not installed")
-		return core.NewPendingError().WithMessage("Ledger v3 preview unavailable: Cluster CRD is not installed")
-	}
-
-	tlsReady, tlsMessage, tlsCAHash, err := createOrUpdateV3TLSResources(ctx, stack, ledger, true)
-	if err != nil {
-		setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "TLSReconcileFailed", err.Error())
-		return err
-	}
-	if waiting, err := resumeV3Cluster(ctx, stack, ledger, tlsReady); waiting || err != nil {
-		if waiting {
-			setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "Resuming", "waiting for retained Ledger v3 preview members")
-		} else {
-			setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "ReconcileFailed", err.Error())
-		}
-		return err
-	}
-	cluster, clusterSpec, err := createOrUpdateV3Cluster(ctx, stack, ledger, version, true, tlsCAHash)
-	if err != nil {
-		setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "ReconcileFailed", err.Error())
-		return err
-	}
-	if !tlsReady {
-		if err := core.DeleteIfExists[*v1beta1.GatewayGRPCAPI](ctx, core.GetResourceName(core.GetObjectName(stack.Name, "ledger"))); err != nil {
-			return err
-		}
-		setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "TLSCertificatePending", tlsMessage)
-		return core.NewPendingError().WithMessage("Ledger v3 preview TLS is not ready: %s", tlsMessage)
-	}
-
-	if err := gatewayhttpapis.Create(ctx, ledger,
-		gatewayhttpapis.WithHealthCheckEndpoint("_healthcheck"),
-		gatewayhttpapis.WithRules(
+	// The HTTP route is written once per reconcile: v2-only by default, with
+	// /v3 added only when the preview is published. Writing it twice would
+	// retrigger this controller and make the route oscillate.
+	rules := []v1beta1.GatewayHTTPAPIRule{gatewayhttpapis.RuleSecured()}
+	cluster, clusterSpec, previewErr := reconcileV3PreviewCluster(ctx, stack, ledger, version)
+	if previewErr == nil {
+		rules = append([]v1beta1.GatewayHTTPAPIRule{
 			gatewayhttpapis.RuleSecuredWithBackend("/v3", ledgerV3HTTPBackendRef(stack.Name, clusterSpec.Service.HttpPort)),
-			gatewayhttpapis.RuleSecured(),
-		),
+		}, rules...)
+	}
+	if err := gatewayhttpapis.Create(ctx, ledger,
+		gatewayhttpapis.WithHealthCheckEndpoint("_healthcheck"),
+		gatewayhttpapis.WithRules(rules...),
 	); err != nil {
 		setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "GatewayReconcileFailed", err.Error())
 		return err
+	}
+	if previewErr != nil {
+		return previewErr
 	}
 
 	if err := gatewaygrpcapis.Create(ctx, ledger,
@@ -122,6 +94,45 @@ func reconcileV3Preview(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.
 
 	setLedgerV3PreviewCondition(ledger, metav1.ConditionTrue, "Running", message)
 	return nil
+}
+
+// reconcileV3PreviewCluster reconciles the preview Cluster and its TLS
+// resources. It returns nil only when the /v3 routes can be published.
+func reconcileV3PreviewCluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Ledger, version string) (*unstructured.Unstructured, *ledgerv1alpha1.ClusterSpec, error) {
+	if !ledgerV3ClusterAvailable {
+		setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "OperatorUnavailable", "Ledger v3 Cluster CRD is not installed")
+		return nil, nil, core.NewPendingError().WithMessage("Ledger v3 preview unavailable: Cluster CRD is not installed")
+	}
+
+	tlsReady, tlsMessage, tlsCAHash, err := createOrUpdateV3TLSResources(ctx, stack, ledger, true)
+	if err != nil {
+		setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "TLSReconcileFailed", err.Error())
+		return nil, nil, err
+	}
+	if waiting, err := resumeV3Cluster(ctx, stack, ledger, tlsReady); waiting || err != nil {
+		if waiting {
+			setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "Resuming", "waiting for retained Ledger v3 preview members")
+		} else {
+			setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "ReconcileFailed", err.Error())
+		}
+		if err == nil {
+			err = core.NewPendingError().WithMessage("waiting for retained Ledger v3 preview members")
+		}
+		return nil, nil, err
+	}
+	cluster, clusterSpec, err := createOrUpdateV3Cluster(ctx, stack, ledger, version, true, tlsCAHash)
+	if err != nil {
+		setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "ReconcileFailed", err.Error())
+		return nil, nil, err
+	}
+	if !tlsReady {
+		if err := core.DeleteIfExists[*v1beta1.GatewayGRPCAPI](ctx, core.GetResourceName(core.GetObjectName(stack.Name, "ledger"))); err != nil {
+			return nil, nil, err
+		}
+		setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "TLSCertificatePending", tlsMessage)
+		return nil, nil, core.NewPendingError().WithMessage("Ledger v3 preview TLS is not ready: %s", tlsMessage)
+	}
+	return cluster, clusterSpec, nil
 }
 
 func ledgerV3HTTPBackendRef(stackName string, port int32) v1beta1.GatewayBackendRef {

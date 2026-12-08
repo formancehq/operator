@@ -1044,6 +1044,12 @@ var _ = Describe("Ledger v3 controller", func() {
 					HaveField("BackendRef.Name", "ledger-"+stack.Name),
 					HaveField("BackendRef.Port", int32(9000)),
 				)))
+				// A healthy preview must not rewrite the route on every reconcile.
+				generation := httpAPI.Generation
+				Consistently(func(g Gomega) int64 {
+					g.Expect(Get(core.GetResourceName(core.GetObjectName(stack.Name, "ledger")), httpAPI)).To(Succeed())
+					return httpAPI.Generation
+				}, "3s", "100ms").Should(Equal(generation))
 
 				grpcAPI := &v1beta1.GatewayGRPCAPI{}
 				Eventually(func(g Gomega) *v1beta1.GatewayBackendRef {
