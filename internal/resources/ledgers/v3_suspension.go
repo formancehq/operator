@@ -70,7 +70,19 @@ func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.Reconci
 	if phase != "Suspended" || cluster.GetGeneration() != observed {
 		return core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster to suspend")
 	}
-	setDisabledLedgerV3Condition(ledger, cluster, "Suspended", "Ledger v3 Cluster is suspended")
+	// Serving readiness is not applicable while the Stack is disabled. A True
+	// suspension condition records the completed lifecycle transition without
+	// keeping Ledger.status.ready pending throughout the disabled interval.
+	ledger.GetConditions().Delete(v1beta1.ConditionTypeMatch(ledgerV3ClusterReadyCondition))
+	ledger.GetConditions().Delete(v1beta1.ConditionTypeMatch(ledgerV3PreviewReadyCondition))
+	ledger.GetConditions().AppendOrReplace(v1beta1.Condition{
+		Type:               ledgerV3SuspendedCondition,
+		Status:             metav1.ConditionTrue,
+		ObservedGeneration: ledger.GetGeneration(),
+		LastTransitionTime: metav1.Now(),
+		Reason:             "Suspended",
+		Message:            "Ledger v3 Cluster is suspended",
+	}, v1beta1.ConditionTypeMatch(ledgerV3SuspendedCondition))
 	return nil
 }
 

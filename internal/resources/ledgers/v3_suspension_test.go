@@ -139,41 +139,59 @@ func TestDisableLedgerWithoutClusterRetainsTLSResources(t *testing.T) {
 }
 
 func TestDisabledV3LedgerKeepsClusterUntilSuspended(t *testing.T) {
-	previous := ledgerV3ClusterAvailable
-	ledgerV3ClusterAvailable = true
-	t.Cleanup(func() { ledgerV3ClusterAvailable = previous })
-	scheme := runtime.NewScheme()
-	require.NoError(t, v1beta1.AddToScheme(scheme))
-	scheme.AddKnownTypeWithName(ledgerV3ClusterGVK, &unstructured.Unstructured{})
-	stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "stack"}, Spec: v1beta1.StackSpec{Disabled: true}}
-	ledger := &v1beta1.Ledger{ObjectMeta: metav1.ObjectMeta{Name: "ledger", UID: "ledger-uid"}}
-	cluster := newV3Cluster()
-	cluster.SetName("stack")
-	cluster.SetNamespace("stack")
-	cluster.SetOwnerReferences([]metav1.OwnerReference{ledgerClusterOwnerReference(ledger)})
-	cluster.Object["spec"] = map[string]any{"clusterID": "original-id", "replicas": int64(3)}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
-	ctx := suspensionTestContext{Context: t.Context(), client: c, scheme: scheme}
-	options := &core.ReconcilerOptions[*v1beta1.Ledger]{Owns: map[client.Object][]builder.OwnsOption{}}
+	for _, preview := range []bool{false, true} {
+		t.Run(map[bool]string{false: "primary", true: "preview"}[preview], func(t *testing.T) {
+			previous := ledgerV3ClusterAvailable
+			ledgerV3ClusterAvailable = true
+			t.Cleanup(func() { ledgerV3ClusterAvailable = previous })
+			scheme := runtime.NewScheme()
+			require.NoError(t, v1beta1.AddToScheme(scheme))
+			scheme.AddKnownTypeWithName(ledgerV3ClusterGVK, &unstructured.Unstructured{})
+			stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "stack"}, Spec: v1beta1.StackSpec{Disabled: true}}
+			ledger := &v1beta1.Ledger{ObjectMeta: metav1.ObjectMeta{Name: "ledger", UID: "ledger-uid"}}
+			cluster := newV3Cluster()
+			cluster.SetName("stack")
+			cluster.SetNamespace("stack")
+			cluster.SetOwnerReferences([]metav1.OwnerReference{ledgerClusterOwnerReference(ledger)})
+			if preview {
+				cluster.SetLabels(map[string]string{ledgerV3PreviewLabel: "true"})
+			}
+			cluster.Object["spec"] = map[string]any{"clusterID": "original-id", "replicas": int64(3)}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
+			ctx := suspensionTestContext{Context: t.Context(), client: c, scheme: scheme}
+			options := &core.ReconcilerOptions[*v1beta1.Ledger]{Owns: map[client.Object][]builder.OwnsOption{}}
 
-	err := disableLedger(ctx, stack, options, ledger)
-	require.Error(t, err)
-	require.Equal(t, "Suspending", ledger.GetConditions().Get(ledgerV3ClusterReadyCondition).Reason)
-	got, exists, err := getV3Cluster(ctx, stack)
-	require.NoError(t, err)
-	require.True(t, exists)
-	require.Equal(t, "original-id", got.Object["spec"].(map[string]any)["clusterID"])
-	suspended, _, err := unstructured.NestedBool(got.Object, "spec", "disabled")
-	require.NoError(t, err)
-	require.True(t, suspended)
+			controller := core.ForObjectController[*v1beta1.Ledger](func(ctx core.Context, options *core.ReconcilerOptions[*v1beta1.Ledger], ledger *v1beta1.Ledger) error {
+				return disableLedger(ctx, stack, options, ledger)
+			})
+			err := controller(ctx, options, ledger)
+			require.Error(t, err)
+			require.False(t, ledger.IsReady())
+			readyCondition := ledgerV3ClusterReadyCondition
+			if preview {
+				readyCondition = ledgerV3PreviewReadyCondition
+			}
+			require.Equal(t, "Suspending", ledger.GetConditions().Get(readyCondition).Reason)
+			got, exists, err := getV3Cluster(ctx, stack)
+			require.NoError(t, err)
+			require.True(t, exists)
+			require.Equal(t, "original-id", got.Object["spec"].(map[string]any)["clusterID"])
+			suspended, _, err := unstructured.NestedBool(got.Object, "spec", "disabled")
+			require.NoError(t, err)
+			require.True(t, suspended)
 
-	got.Object["status"] = map[string]any{"phase": "Suspended", "observedGeneration": got.GetGeneration()}
-	require.NoError(t, c.Update(ctx, got))
-	require.NoError(t, disableLedger(ctx, stack, options, ledger))
-	require.Equal(t, "Suspended", ledger.GetConditions().Get(ledgerV3ClusterReadyCondition).Reason)
-	got, _, err = getV3Cluster(ctx, stack)
-	require.NoError(t, err)
-	require.Equal(t, "original-id", got.Object["spec"].(map[string]any)["clusterID"])
+			got.Object["status"] = map[string]any{"phase": "Suspended", "observedGeneration": got.GetGeneration()}
+			require.NoError(t, c.Update(ctx, got))
+			require.NoError(t, controller(ctx, options, ledger))
+			require.True(t, ledger.IsReady())
+			require.Nil(t, ledger.GetConditions().Get(ledgerV3ClusterReadyCondition))
+			require.Nil(t, ledger.GetConditions().Get(ledgerV3PreviewReadyCondition))
+			require.Equal(t, metav1.ConditionTrue, ledger.GetConditions().Get(ledgerV3SuspendedCondition).Status)
+			got, _, err = getV3Cluster(ctx, stack)
+			require.NoError(t, err)
+			require.Equal(t, "original-id", got.Object["spec"].(map[string]any)["clusterID"])
+		})
+	}
 }
 
 func TestDisabledV3LedgerRejectsCRDPruningDisabled(t *testing.T) {

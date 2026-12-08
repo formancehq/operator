@@ -42,8 +42,12 @@ continues to use its existing resource cleanup before waiting for a v3 preview
 Cluster alongside v2 to suspend. A blocked stop leaves the Ledger Pods running
 without Gateway exposure and reports the safety reason on the Cluster.
 The Stack operator refuses to suspend or resume a Cluster it does not control.
-During disable, the Ledger v3 readiness condition reports `Suspending` until
-the Cluster observes its disabled generation, then `Suspended`. If the installed
+During disable, the Ledger v3 readiness condition reports `Suspending` and
+`Ledger.status.ready` is false until the Cluster observes its disabled generation.
+Once suspension completes, the serving readiness condition is removed,
+`LedgerV3Suspended=True` records the state, and `Ledger.status.ready` becomes
+true to mark the requested disable operation complete. The suspension condition
+is removed when the Stack is re-enabled. If the installed
 Cluster CRD discards `spec.disabled`, reconciliation reports an unsupported CRD
 error and retains the Cluster. A resume marker keeps pending configuration
 changes pinned until the resumed generation is observed; ordinary running

@@ -38,6 +38,7 @@ const (
 	ledgerV3Threshold             = v1beta1.LedgerV3Version
 	ledgerV3ClusterReadyCondition = "LedgerV3ClusterReady"
 	ledgerV3PreviewReadyCondition = "LedgerV3PreviewReady"
+	ledgerV3SuspendedCondition    = "LedgerV3Suspended"
 	ledgerV3PreviewLabel          = "formance.com/ledger-v3-preview"
 	// ledgerV3PreviewVersionAnnotation records, on the preview Cluster, the
 	// ledger.v3.preview-version value it was reconciled from. Consumers gating
