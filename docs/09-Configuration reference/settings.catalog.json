@@ -494,7 +494,7 @@
       "key": "ledger.v3.preview-version",
       "valueType": "string",
       "sources": [
-        "internal/resources/ledgers/v3_preview.go:44"
+        "internal/resources/ledgers/v3_preview.go:46"
       ]
     },
     {
