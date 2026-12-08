@@ -40,6 +40,7 @@ import (
 //+kubebuilder:rbac:groups=batch,resources=cronjobs,verbs=get;list;watch;create;update;patch;delete
 
 func Reconcile(ctx Context, stack *v1beta1.Stack, ledger *v1beta1.Ledger, version string) error {
+	ledger.GetConditions().Delete(v1beta1.ConditionTypeMatch(ledgerV3SuspendedCondition))
 	if isLedgerV3(version) {
 		return reconcileV3(ctx, stack, ledger, version)
 	}
@@ -153,6 +154,7 @@ func init() {
 	Init(
 		WithModuleReconciler(Reconcile,
 			NoRequirements(),
+			WithDisabledModuleHandler(disableLedger),
 			WithOwn[*v1beta1.Ledger](&appsv1.Deployment{}),
 			WithOwn[*v1beta1.Ledger](&batchv1.Job{}),
 			WithOwn[*v1beta1.Ledger](&corev1.Service{}),

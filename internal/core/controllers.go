@@ -145,6 +145,9 @@ func ForModule[T v1beta1.Module](requirements ModuleRequirements, underlyingCont
 
 		if stack.Spec.Disabled {
 			t.GetConditions().Delete(v1beta1.ConditionTypeMatch(DependenciesSatisfiedCondition))
+			if reconcilerOptions.DisabledHandle != nil {
+				return reconcilerOptions.DisabledHandle(ctx, stack, reconcilerOptions, t)
+			}
 			// notes(gfyrag): When disabling a stack, we remove all owned objects for modules.
 			// Owned objects must be controlled by the module.
 			// if not, they will not be automatically removed on stack removal.

@@ -38,6 +38,7 @@ const (
 	ledgerV3Threshold             = v1beta1.LedgerV3Version
 	ledgerV3ClusterReadyCondition = "LedgerV3ClusterReady"
 	ledgerV3PreviewReadyCondition = "LedgerV3PreviewReady"
+	ledgerV3SuspendedCondition    = "LedgerV3Suspended"
 	ledgerV3PreviewLabel          = "formance.com/ledger-v3-preview"
 	// ledgerV3PreviewVersionAnnotation records, on the preview Cluster, the
 	// ledger.v3.preview-version value it was reconciled from. Consumers gating
@@ -220,6 +221,14 @@ func reconcileV3(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Ledger,
 	tlsReady, tlsMessage, tlsCAHash, err := createOrUpdateV3TLSResources(ctx, stack, ledger, false)
 	if err != nil {
 		setLedgerV3Condition(ledger, metav1.ConditionFalse, "TLSReconcileFailed", err.Error())
+		return err
+	}
+	if waiting, err := resumeV3Cluster(ctx, stack, ledger, tlsReady); waiting || err != nil {
+		if waiting {
+			setLedgerV3Condition(ledger, metav1.ConditionFalse, "Resuming", "waiting for retained Ledger v3 members")
+		} else {
+			setLedgerV3Condition(ledger, metav1.ConditionFalse, "ReconcileFailed", err.Error())
+		}
 		return err
 	}
 
@@ -450,6 +459,10 @@ func createOrUpdateV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1b
 	if err != nil {
 		return nil, nil, fmt.Errorf("converting Ledger v3 Cluster spec: %w", err)
 	}
+	// Stack.spec.disabled is the sole Stack-managed suspension source. Keep
+	// disabled only when the installed CRD retained it on the stored Cluster;
+	// older CRDs prune the field and would otherwise cause an update loop.
+	delete(desiredSpecMap, "disabled")
 	// ResourceRequirements is a value struct in the Ledger API. The
 	// unstructured converter therefore emits an empty resources object even
 	// though the JSON field is tagged omitempty. Remove it when neither the
@@ -463,6 +476,13 @@ func createOrUpdateV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1b
 	cluster.SetNamespace(stack.Name)
 	cluster.SetName(stack.Name)
 	_, err = controllerutil.CreateOrUpdate(ctx, ctx.GetClient(), cluster, func() error {
+		storedDisabled, hasDisabled, err := unstructured.NestedBool(cluster.Object, "spec", "disabled")
+		if err != nil {
+			return fmt.Errorf("reading Ledger v3 Cluster disabled field: %w", err)
+		}
+		if hasDisabled {
+			desiredSpecMap["disabled"] = storedDisabled
+		}
 		if err := preserveLedgerV3ClusterID(cluster, desiredSpecMap, desiredSpec.ClusterID); err != nil {
 			return err
 		}
