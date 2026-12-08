@@ -809,8 +809,19 @@ var _ = Describe("Ledger v3 controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(currentID).To(Equal(originalID))
 
+		// Gateway access is removed while suspension is still pending.
+		Eventually(func() bool {
+			err := Get(core.GetResourceName(core.GetObjectName(stack.Name, "ledger")), grpcAPI)
+			return apierrors.IsNotFound(err)
+		}).Should(BeTrue())
+		httpAPI := &v1beta1.GatewayHTTPAPI{}
+		Eventually(func() bool {
+			err := Get(core.GetResourceName(core.GetObjectName(stack.Name, "ledger")), httpAPI)
+			return apierrors.IsNotFound(err)
+		}).Should(BeTrue())
+
 		// The Ledger operator is not running in envtest. Publish the status it
-		// would set after all Pods are stopped so Stack can remove the gateway.
+		// would set after all Pods are stopped so Stack can finish disabling.
 		Eventually(func() error {
 			if err := Get(types.NamespacedName{Namespace: stack.Name, Name: stack.Name}, cluster); err != nil {
 				return err

@@ -124,6 +124,9 @@ creates an isolated v3 `Cluster`. Gateway exposes the preview through:
 - gRPC service `ledger.BucketService`, which targets the TLS-enabled v3
   cluster.
 
+The v2 HTTP route is reconciled before preview work, so a preview TLS,
+Cluster, or resume error does not leave a healthy v2 Ledger inaccessible.
+
 The Operator creates and mounts a cert-manager-managed CA for the Gateway to
 verify the v3 gRPC backend. The gRPC route is published only after both the
 `Certificate` and its TLS `Secret` are ready.

@@ -76,6 +76,7 @@ func TestDisableLedgerWithoutClusterCapabilityCleansOnlyDisposableObjects(t *tes
 	}
 	stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "stack"}, Spec: v1beta1.StackSpec{Disabled: true}}
 	ledger := &v1beta1.Ledger{ObjectMeta: metav1.ObjectMeta{Name: "ledger", UID: "ledger-uid"}, Spec: v1beta1.LedgerSpec{StackDependency: v1beta1.StackDependency{Stack: stack.Name}}}
+	setLedgerV3Condition(ledger, metav1.ConditionFalse, "TLSReconcileFailed", "stale failure")
 	owner := ledgerClusterOwnerReference(ledger)
 	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "v2", Namespace: stack.Name, OwnerReferences: []metav1.OwnerReference{owner}}}
 	cluster := newV3Cluster()
@@ -99,6 +100,7 @@ func TestDisableLedgerWithoutClusterCapabilityCleansOnlyDisposableObjects(t *tes
 	}}
 
 	require.NoError(t, disableLedger(ctx, stack, options, ledger), "cleanup must not depend on resolving the module version")
+	require.Nil(t, ledger.GetConditions().Get(ledgerV3ClusterReadyCondition))
 	err := c.Get(ctx, types.NamespacedName{Name: deployment.Name, Namespace: deployment.Namespace}, &appsv1.Deployment{})
 	require.True(t, apierrors.IsNotFound(err), "v2 Deployment must be removed: %v", err)
 	for _, object := range objects[1:] {
@@ -119,6 +121,7 @@ func TestDisableLedgerWithoutClusterRetainsTLSResources(t *testing.T) {
 	}
 	stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "stack", UID: "stack-uid"}, Spec: v1beta1.StackSpec{Disabled: true}}
 	ledger := &v1beta1.Ledger{ObjectMeta: metav1.ObjectMeta{Name: "ledger", UID: "ledger-uid"}, Spec: v1beta1.LedgerSpec{StackDependency: v1beta1.StackDependency{Stack: stack.Name}}}
+	setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "TLSReconcileFailed", "stale failure")
 	owner := ledgerClusterOwnerReference(ledger)
 	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "v2", Namespace: stack.Name, OwnerReferences: []metav1.OwnerReference{owner}}}
 	objects := []client.Object{deployment}
@@ -137,6 +140,7 @@ func TestDisableLedgerWithoutClusterRetainsTLSResources(t *testing.T) {
 	}}
 
 	require.NoError(t, disableLedger(ctx, stack, options, ledger))
+	require.Nil(t, ledger.GetConditions().Get(ledgerV3PreviewReadyCondition))
 	err := c.Get(ctx, types.NamespacedName{Name: deployment.Name, Namespace: deployment.Namespace}, &appsv1.Deployment{})
 	require.True(t, apierrors.IsNotFound(err), "v2 Deployment must be removed: %v", err)
 	for _, object := range objects[1:] {
@@ -244,10 +248,23 @@ func TestOwnerReadoptionConflictReportsConcurrentUpdate(t *testing.T) {
 	cluster.SetName("stack")
 	cluster.SetNamespace("stack")
 	cluster.SetOwnerReferences([]metav1.OwnerReference{ledgerClusterOwnerReference(oldLedger)})
+	cluster.Object["spec"] = map[string]any{"disabled": true}
+	cluster.Object["status"] = map[string]any{"phase": "Suspended", "suspension": map[string]any{"phase": "Suspended"}}
 	c := conflictingPatchClient{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()}
 	ctx := suspensionTestContext{Context: t.Context(), client: c, scheme: scheme}
 	readopted, err := ensureV3ClusterOwnership(ctx, ledger, cluster)
 	require.True(t, readopted)
+	require.ErrorContains(t, err, "concurrent Ledger v3 Cluster update")
+	previous := ledgerV3ClusterAvailable
+	ledgerV3ClusterAvailable = true
+	t.Cleanup(func() { ledgerV3ClusterAvailable = previous })
+	stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "stack"}}
+	options := &core.ReconcilerOptions[*v1beta1.Ledger]{Owns: map[client.Object][]builder.OwnsOption{}}
+	err = disableLedger(ctx, stack, options, ledger)
+	require.ErrorContains(t, err, "concurrent Ledger v3 Cluster update")
+	require.Equal(t, "Suspending", ledger.GetConditions().Get(ledgerV3ClusterReadyCondition).Reason)
+	waiting, err := resumeV3Cluster(ctx, stack, ledger, true)
+	require.True(t, waiting)
 	require.ErrorContains(t, err, "concurrent Ledger v3 Cluster update")
 }
 

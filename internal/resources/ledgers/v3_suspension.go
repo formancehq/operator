@@ -26,6 +26,7 @@ func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.Reconci
 		return err
 	}
 	if !ledgerV3ClusterAvailable {
+		clearDisabledLedgerV3Readiness(ledger)
 		return nil
 	}
 	cluster, exists, err := getV3Cluster(ctx, stack)
@@ -33,16 +34,24 @@ func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.Reconci
 		return err
 	}
 	if !exists {
+		clearDisabledLedgerV3Readiness(ledger)
 		return nil
 	}
 	readopted, err := ensureV3ClusterOwnership(ctx, ledger, cluster)
+	if readopted {
+		message := "waiting for Ledger v3 Cluster owner re-adoption"
+		if err != nil {
+			message = err.Error()
+		}
+		setDisabledLedgerV3Condition(ledger, cluster, "Suspending", message)
+		if err != nil {
+			return err
+		}
+		return core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster owner re-adoption")
+	}
 	if err != nil {
 		setDisabledLedgerV3Condition(ledger, cluster, "OwnershipFailed", err.Error())
 		return err
-	}
-	if readopted {
-		setDisabledLedgerV3Condition(ledger, cluster, "Suspending", "waiting for Ledger v3 Cluster owner re-adoption")
-		return core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster owner re-adoption")
 	}
 	if !cluster.GetDeletionTimestamp().IsZero() {
 		err := core.NewPendingError().WithMessage("Ledger v3 Cluster is deleting; reversible suspension is unavailable")
@@ -74,8 +83,7 @@ func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.Reconci
 	// Serving readiness is not applicable while the Stack is disabled. A True
 	// suspension condition records the completed lifecycle transition without
 	// keeping Ledger.status.ready pending throughout the disabled interval.
-	ledger.GetConditions().Delete(v1beta1.ConditionTypeMatch(ledgerV3ClusterReadyCondition))
-	ledger.GetConditions().Delete(v1beta1.ConditionTypeMatch(ledgerV3PreviewReadyCondition))
+	clearDisabledLedgerV3Readiness(ledger)
 	ledger.GetConditions().AppendOrReplace(v1beta1.Condition{
 		Type:               ledgerV3SuspendedCondition,
 		Status:             metav1.ConditionTrue,
@@ -85,6 +93,11 @@ func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.Reconci
 		Message:            "Ledger v3 Cluster is suspended",
 	}, v1beta1.ConditionTypeMatch(ledgerV3SuspendedCondition))
 	return nil
+}
+
+func clearDisabledLedgerV3Readiness(ledger *v1beta1.Ledger) {
+	ledger.GetConditions().Delete(v1beta1.ConditionTypeMatch(ledgerV3ClusterReadyCondition))
+	ledger.GetConditions().Delete(v1beta1.ConditionTypeMatch(ledgerV3PreviewReadyCondition))
 }
 
 func setDisabledLedgerV3Condition(ledger *v1beta1.Ledger, cluster *unstructured.Unstructured, reason, message string) {
@@ -167,11 +180,14 @@ func resumeV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Led
 		return false, nil
 	}
 	readopted, err := ensureV3ClusterOwnership(ctx, ledger, cluster)
+	if readopted {
+		if err != nil {
+			return true, err
+		}
+		return true, core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster owner re-adoption")
+	}
 	if err != nil {
 		return false, err
-	}
-	if readopted {
-		return true, core.NewPendingError().WithMessage("waiting for Ledger v3 Cluster owner re-adoption")
 	}
 	clusterPhase, _, err := unstructured.NestedString(cluster.Object, "status", "phase")
 	if err != nil {

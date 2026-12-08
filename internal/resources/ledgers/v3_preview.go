@@ -52,6 +52,14 @@ func ledgerV3PreviewVersion(ctx core.Context, stack *v1beta1.Stack) (string, err
 }
 
 func reconcileV3Preview(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.Ledger, version string) error {
+	// Keep the v2 route available even when preview reconciliation fails.
+	if err := gatewayhttpapis.Create(ctx, ledger,
+		gatewayhttpapis.WithHealthCheckEndpoint("_healthcheck"),
+		gatewayhttpapis.WithRules(gatewayhttpapis.RuleSecured()),
+	); err != nil {
+		setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "GatewayReconcileFailed", err.Error())
+		return err
+	}
 	if !ledgerV3ClusterAvailable {
 		setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "OperatorUnavailable", "Ledger v3 Cluster CRD is not installed")
 		return core.NewPendingError().WithMessage("Ledger v3 preview unavailable: Cluster CRD is not installed")
@@ -63,15 +71,6 @@ func reconcileV3Preview(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.
 		return err
 	}
 	if waiting, err := resumeV3Cluster(ctx, stack, ledger, tlsReady); waiting || err != nil {
-		if waiting {
-			if routeErr := gatewayhttpapis.Create(ctx, ledger,
-				gatewayhttpapis.WithHealthCheckEndpoint("_healthcheck"),
-				gatewayhttpapis.WithRules(gatewayhttpapis.RuleSecured()),
-			); routeErr != nil {
-				setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "GatewayReconcileFailed", routeErr.Error())
-				return routeErr
-			}
-		}
 		if waiting {
 			setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "Resuming", "waiting for retained Ledger v3 preview members")
 		} else {
@@ -86,13 +85,6 @@ func reconcileV3Preview(ctx core.Context, stack *v1beta1.Stack, ledger *v1beta1.
 	}
 	if !tlsReady {
 		if err := core.DeleteIfExists[*v1beta1.GatewayGRPCAPI](ctx, core.GetResourceName(core.GetObjectName(stack.Name, "ledger"))); err != nil {
-			return err
-		}
-		if err := gatewayhttpapis.Create(ctx, ledger,
-			gatewayhttpapis.WithHealthCheckEndpoint("_healthcheck"),
-			gatewayhttpapis.WithRules(gatewayhttpapis.RuleSecured()),
-		); err != nil {
-			setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "GatewayReconcileFailed", err.Error())
 			return err
 		}
 		setLedgerV3PreviewCondition(ledger, metav1.ConditionFalse, "TLSCertificatePending", tlsMessage)
