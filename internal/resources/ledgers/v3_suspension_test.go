@@ -36,6 +36,12 @@ type failingPatchClient struct {
 
 type pruningDisabledClient struct{ client.Client }
 
+type conflictingPatchClient struct{ client.Client }
+
+func (c conflictingPatchClient) Patch(context.Context, client.Object, client.Patch, ...client.PatchOption) error {
+	return apierrors.NewConflict(schema.GroupResource{Group: ledgerV3ClusterGVK.Group, Resource: "clusters"}, "stack", errors.New("concurrent update"))
+}
+
 func (c pruningDisabledClient) Patch(ctx context.Context, object client.Object, patch client.Patch, options ...client.PatchOption) error {
 	if err := c.Client.Patch(ctx, object, patch, options...); err != nil {
 		return err
@@ -187,6 +193,11 @@ func TestDisabledV3LedgerKeepsClusterUntilSuspended(t *testing.T) {
 			require.Nil(t, ledger.GetConditions().Get(ledgerV3ClusterReadyCondition))
 			require.Nil(t, ledger.GetConditions().Get(ledgerV3PreviewReadyCondition))
 			require.Equal(t, metav1.ConditionTrue, ledger.GetConditions().Get(ledgerV3SuspendedCondition).Status)
+			got.Object["status"] = map[string]any{"phase": "Running", "observedGeneration": got.GetGeneration()}
+			require.NoError(t, c.Update(ctx, got))
+			require.Error(t, controller(ctx, options, ledger))
+			require.Nil(t, ledger.GetConditions().Get(ledgerV3SuspendedCondition))
+			require.False(t, ledger.IsReady())
 			got, _, err = getV3Cluster(ctx, stack)
 			require.NoError(t, err)
 			require.Equal(t, "original-id", got.Object["spec"].(map[string]any)["clusterID"])
@@ -208,6 +219,36 @@ func TestDisabledV3LedgerRejectsCRDPruningDisabled(t *testing.T) {
 	c := pruningDisabledClient{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()}
 	ctx := suspensionTestContext{Context: t.Context(), client: c, scheme: scheme}
 	require.ErrorContains(t, setV3ClusterDisabled(ctx, cluster, true), "CRD does not support suspension")
+}
+
+func TestResumeV3ClusterAcceptsOmittedDisabledField(t *testing.T) {
+	scheme := runtime.NewScheme()
+	scheme.AddKnownTypeWithName(ledgerV3ClusterGVK, &unstructured.Unstructured{})
+	cluster := newV3Cluster()
+	cluster.SetName("stack")
+	cluster.SetNamespace("stack")
+	cluster.Object["spec"] = map[string]any{"disabled": true, "clusterID": "original-id"}
+	c := pruningDisabledClient{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()}
+	ctx := suspensionTestContext{Context: t.Context(), client: c, scheme: scheme}
+	require.NoError(t, setV3ClusterDisabled(ctx, cluster, false))
+}
+
+func TestOwnerReadoptionConflictReportsConcurrentUpdate(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	scheme.AddKnownTypeWithName(ledgerV3ClusterGVK, &unstructured.Unstructured{})
+	ledger := &v1beta1.Ledger{ObjectMeta: metav1.ObjectMeta{Name: "ledger", UID: "new-uid"}}
+	oldLedger := ledger.DeepCopy()
+	oldLedger.UID = "old-uid"
+	cluster := newV3Cluster()
+	cluster.SetName("stack")
+	cluster.SetNamespace("stack")
+	cluster.SetOwnerReferences([]metav1.OwnerReference{ledgerClusterOwnerReference(oldLedger)})
+	c := conflictingPatchClient{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()}
+	ctx := suspensionTestContext{Context: t.Context(), client: c, scheme: scheme}
+	readopted, err := ensureV3ClusterOwnership(ctx, ledger, cluster)
+	require.True(t, readopted)
+	require.ErrorContains(t, err, "concurrent Ledger v3 Cluster update")
 }
 
 func TestDisableLedgerCleansV2WhilePreviewSuspensionIsPending(t *testing.T) {

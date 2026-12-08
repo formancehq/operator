@@ -21,6 +21,7 @@ const ledgerV3ResumePendingAnnotation = "formance.com/ledger-v3-resume-pending"
 // workloads retain their historical cleanup; a concurrent v3 preview Cluster
 // is suspended instead of deleted.
 func disableLedger(ctx core.Context, stack *v1beta1.Stack, options *core.ReconcilerOptions[*v1beta1.Ledger], ledger *v1beta1.Ledger) error {
+	ledger.GetConditions().Delete(v1beta1.ConditionTypeMatch(ledgerV3SuspendedCondition))
 	if err := deleteNonDurableLedgerObjects(ctx, ledger, options.Owns); err != nil {
 		return err
 	}
@@ -136,7 +137,7 @@ func setV3ClusterDisabled(ctx core.Context, cluster *unstructured.Unstructured, 
 	if err != nil {
 		return err
 	}
-	if !present || got != disabled {
+	if disabled && !present || present && got != disabled {
 		return fmt.Errorf("installed Ledger Cluster CRD does not support suspension: spec.disabled was not persisted")
 	}
 	cluster.Object = persisted.Object
@@ -254,7 +255,7 @@ func ensureV3ClusterOwnership(ctx core.Context, ledger *v1beta1.Ledger, cluster 
 	cluster.SetOwnerReferences(references)
 	if err := ctx.GetClient().Patch(ctx, cluster, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		if apierrors.IsConflict(err) {
-			return true, nil
+			return true, core.NewPendingError().WithMessage("waiting for a concurrent Ledger v3 Cluster update")
 		}
 		return false, err
 	}
