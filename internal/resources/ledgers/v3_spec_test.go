@@ -1,6 +1,7 @@
 package ledgers
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -10,6 +11,7 @@ import (
 
 	ledgerv1alpha1 "github.com/formancehq/ledger/misc/operator/api/v1alpha1"
 
+	"github.com/formancehq/operator/v3/api/formance.com/v1beta1"
 	"github.com/formancehq/operator/v3/internal/resources/auths"
 	"github.com/formancehq/operator/v3/internal/resources/settings"
 )
@@ -294,4 +296,49 @@ func TestComposeLedgerV3ClusterSpecRejectsOversizedAuthRetries(t *testing.T) {
 		Auth: &auths.ProtectedAuthConfiguration{ReadKeySetMaxRetries: int(^uint32(0)>>1) + 1},
 	})
 	require.ErrorContains(t, err, "must fit in int32")
+}
+
+// Since v3.0.0-rc.6 the ledger-operator rejects an extraEnv entry named DEBUG,
+// because it generates DEBUG from spec.debug. The Stack debug flag must reach
+// the Cluster through spec.debug only.
+func TestComposeLedgerV3ClusterSpecCarriesDebugOnlyInTypedField(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		stackDebug  bool
+		ledgerDebug bool
+		dev         bool
+	}{
+		{name: "no debug"},
+		{name: "stack debug", stackDebug: true},
+		{name: "ledger debug", ledgerDebug: true},
+		{name: "stack and ledger debug with dev", stackDebug: true, ledgerDebug: true, dev: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			stack := &v1beta1.Stack{}
+			stack.Name = "stack0"
+			stack.Spec.Debug = tc.stackDebug
+			stack.Spec.Dev = tc.dev
+			ledger := &v1beta1.Ledger{}
+			ledger.Spec.Debug = tc.ledgerDebug
+
+			actual, err := composeLedgerV3ClusterSpec(&ledgerv1alpha1.ClusterSpec{}, ledgerV3SpecOverrides{
+				ImageTag:     "v3.0.0-rc.6",
+				Replicas:     3,
+				InstanceName: stack.Name,
+				Debug:        ledgerV3Debug(stack, ledger),
+				ExtraEnv:     ledgerV3ExtraEnv(stack, ledger),
+			})
+			require.NoError(t, err)
+
+			require.Equal(t, tc.stackDebug || tc.ledgerDebug, actual.Debug)
+			require.Equal(t, []corev1.EnvVar{
+				{Name: "DEV", Value: strconv.FormatBool(tc.dev)},
+				{Name: "STACK", Value: "stack0"},
+			}, actual.ExtraEnv)
+		})
+	}
 }

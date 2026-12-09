@@ -440,12 +440,12 @@ func createOrUpdateV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1b
 		ImagePullSecrets:          image.PullSecrets,
 		Replicas:                  replicas,
 		InstanceName:              stack.Name,
-		Debug:                     stack.Spec.Debug || ledger.Spec.Debug,
+		Debug:                     ledgerV3Debug(stack, ledger),
 		TLSSecretName:             ledgerV3TLSName(stack.Name),
 		TLSCAHash:                 tlsCAHash,
 		Preview:                   preview,
 		Resources:                 resourceRequirements,
-		ExtraEnv:                  core.GetDevEnvVars(stack, ledger),
+		ExtraEnv:                  ledgerV3ExtraEnv(stack, ledger),
 		Monitoring:                monitoringConfiguration,
 		Auth:                      authConfiguration,
 		ServiceAccountName:        serviceAccountName,
@@ -552,6 +552,25 @@ func ledgerV3BaseSpec(ctx core.Context, stack string) (*ledgerv1alpha1.ClusterSp
 	}
 
 	return configurations[0].Spec.Cluster.DeepCopy(), nil
+}
+
+// ledgerV3Debug reports whether the Ledger v3 Cluster runs in debug mode. The
+// typed spec.debug field is the only channel for it: the ledger-operator
+// generates the DEBUG environment variable from spec.debug.
+func ledgerV3Debug(stack *v1beta1.Stack, ledger *v1beta1.Ledger) bool {
+	return stack.Spec.Debug || ledger.Spec.Debug
+}
+
+// ledgerV3ExtraEnv returns the Stack development environment variables for a
+// Ledger v3 Cluster's spec.extraEnv, without DEBUG. Every v3 ledger-operator
+// release generates DEBUG from spec.debug (see ledgerV3Debug). Since
+// v3.0.0-rc.6 (formancehq/ledger#2685) it also rejects an extraEnv entry that
+// names a variable it generates, which leaves the Cluster ConfigValid=False
+// and blocks its upgrades.
+func ledgerV3ExtraEnv(stack *v1beta1.Stack, ledger *v1beta1.Ledger) []corev1.EnvVar {
+	return slices.DeleteFunc(core.GetDevEnvVars(stack, ledger), func(env corev1.EnvVar) bool {
+		return env.Name == "DEBUG"
+	})
 }
 
 func hasResourceRequirements(resources *corev1.ResourceRequirements) bool {
