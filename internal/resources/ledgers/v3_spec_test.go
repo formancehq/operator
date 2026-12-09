@@ -12,6 +12,7 @@ import (
 	ledgerv1alpha1 "github.com/formancehq/ledger/misc/operator/api/v1alpha1"
 
 	"github.com/formancehq/operator/v3/api/formance.com/v1beta1"
+	"github.com/formancehq/operator/v3/internal/core"
 	"github.com/formancehq/operator/v3/internal/resources/auths"
 	"github.com/formancehq/operator/v3/internal/resources/settings"
 )
@@ -300,7 +301,8 @@ func TestComposeLedgerV3ClusterSpecRejectsOversizedAuthRetries(t *testing.T) {
 
 // Since v3.0.0-rc.6 the ledger-operator rejects an extraEnv entry named DEBUG,
 // because it generates DEBUG from spec.debug. The Stack debug flag must reach
-// the Cluster through spec.debug only.
+// the Cluster through spec.debug only, and a DEBUG entry from the
+// LedgerConfiguration must not reach extraEnv either.
 func TestComposeLedgerV3ClusterSpecCarriesDebugOnlyInTypedField(t *testing.T) {
 	t.Parallel()
 
@@ -309,11 +311,26 @@ func TestComposeLedgerV3ClusterSpecCarriesDebugOnlyInTypedField(t *testing.T) {
 		stackDebug  bool
 		ledgerDebug bool
 		dev         bool
+		baseEnv     []corev1.EnvVar
+		wantBaseEnv []corev1.EnvVar
 	}{
 		{name: "no debug"},
 		{name: "stack debug", stackDebug: true},
 		{name: "ledger debug", ledgerDebug: true},
 		{name: "stack and ledger debug with dev", stackDebug: true, ledgerDebug: true, dev: true},
+		{
+			name:       "configuration DEBUG is dropped and its other entries are kept",
+			stackDebug: true,
+			baseEnv: []corev1.EnvVar{
+				{Name: "BEFORE", Value: "1"},
+				{Name: "DEBUG", Value: "false"},
+				{Name: "AFTER", Value: "2"},
+			},
+			wantBaseEnv: []corev1.EnvVar{
+				{Name: "BEFORE", Value: "1"},
+				{Name: "AFTER", Value: "2"},
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -324,21 +341,24 @@ func TestComposeLedgerV3ClusterSpecCarriesDebugOnlyInTypedField(t *testing.T) {
 			stack.Spec.Dev = tc.dev
 			ledger := &v1beta1.Ledger{}
 			ledger.Spec.Debug = tc.ledgerDebug
+			base := &ledgerv1alpha1.ClusterSpec{ExtraEnv: tc.baseEnv}
 
-			actual, err := composeLedgerV3ClusterSpec(&ledgerv1alpha1.ClusterSpec{}, ledgerV3SpecOverrides{
+			actual, err := composeLedgerV3ClusterSpec(base, ledgerV3SpecOverrides{
 				ImageTag:     "v3.0.0-rc.6",
 				Replicas:     3,
 				InstanceName: stack.Name,
 				Debug:        ledgerV3Debug(stack, ledger),
-				ExtraEnv:     ledgerV3ExtraEnv(stack, ledger),
+				ExtraEnv:     core.GetDevEnvVars(stack, ledger),
 			})
 			require.NoError(t, err)
 
 			require.Equal(t, tc.stackDebug || tc.ledgerDebug, actual.Debug)
-			require.Equal(t, []corev1.EnvVar{
-				{Name: "DEV", Value: strconv.FormatBool(tc.dev)},
-				{Name: "STACK", Value: "stack0"},
-			}, actual.ExtraEnv)
+			require.Equal(t, append(tc.wantBaseEnv,
+				corev1.EnvVar{Name: "DEV", Value: strconv.FormatBool(tc.dev)},
+				corev1.EnvVar{Name: "STACK", Value: "stack0"},
+			), actual.ExtraEnv)
+			// The base configuration is not mutated.
+			require.Equal(t, tc.baseEnv, base.ExtraEnv)
 		})
 	}
 }

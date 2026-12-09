@@ -92,6 +92,18 @@ func composeLedgerV3ClusterSpec(base *ledgerv1alpha1.ClusterSpec, overrides ledg
 	if len(overrides.ExtraEnv) > 0 {
 		spec.ExtraEnv = core.MergeEnvVars(spec.ExtraEnv, overrides.ExtraEnv)
 	}
+	// spec.debug above is the only channel for DEBUG. Every v3 ledger-operator
+	// release generates DEBUG from spec.debug, and since v3.0.0-rc.6
+	// (formancehq/ledger#2685) it rejects an extraEnv entry that names a
+	// variable it generates, which leaves the Cluster ConfigValid=False and
+	// blocks its upgrades. Drop DEBUG whether it comes from the Stack
+	// environment or from the LedgerConfiguration.
+	spec.ExtraEnv = slices.DeleteFunc(spec.ExtraEnv, func(env corev1.EnvVar) bool {
+		return env.Name == "DEBUG"
+	})
+	if len(spec.ExtraEnv) == 0 {
+		spec.ExtraEnv = nil
+	}
 	applyLedgerV3Monitoring(spec, overrides.Monitoring)
 	if err := applyLedgerV3Auth(spec, overrides.Auth); err != nil {
 		return nil, err
