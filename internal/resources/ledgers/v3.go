@@ -440,7 +440,7 @@ func createOrUpdateV3Cluster(ctx core.Context, stack *v1beta1.Stack, ledger *v1b
 		ImagePullSecrets:          image.PullSecrets,
 		Replicas:                  replicas,
 		InstanceName:              stack.Name,
-		Debug:                     stack.Spec.Debug || ledger.Spec.Debug,
+		Debug:                     ledgerV3Debug(stack, ledger),
 		TLSSecretName:             ledgerV3TLSName(stack.Name),
 		TLSCAHash:                 tlsCAHash,
 		Preview:                   preview,
@@ -552,6 +552,14 @@ func ledgerV3BaseSpec(ctx core.Context, stack string) (*ledgerv1alpha1.ClusterSp
 	}
 
 	return configurations[0].Spec.Cluster.DeepCopy(), nil
+}
+
+// ledgerV3Debug reports whether the Ledger v3 Cluster runs in debug mode. The
+// typed spec.debug field is the only channel for it: the ledger-operator
+// generates the DEBUG environment variable from spec.debug, and
+// composeLedgerV3ClusterSpec removes DEBUG from spec.extraEnv.
+func ledgerV3Debug(stack *v1beta1.Stack, ledger *v1beta1.Ledger) bool {
+	return stack.Spec.Debug || ledger.Spec.Debug
 }
 
 func hasResourceRequirements(resources *corev1.ResourceRequirements) bool {
