@@ -1,6 +1,6 @@
 dependencies:
 - name: operator-crds
   repository: file://../crds
-  version: 3.21.3
-digest: sha256:105386184d5960b4641b8a47a5c6223d455609cf1d073299520a98692d40dc2c
-generated: "2026-11-20T16:06:48.56557+01:00"
+  version: 3.22.0
+digest: sha256:1d5d9a74ba91c257fefe26736021e60709fa387efa7067e1f9bf018310194716
+generated: "2026-12-09T13:18:37.708225024+01:00"
