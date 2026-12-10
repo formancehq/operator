@@ -86,7 +86,7 @@ var (
 
 	// connectivityLedgerScopes is the exact set of Ledger v3 scopes Connectivity's
 	// ingestion path requires for its Core calls: ReadAccount (cursor GetAccount),
-	// WriteLedger (CreateLedger, CreateIndex, SaveNumscript), ExecuteNumscript
+	// WriteLedger (CreateLedger, SaveNumscript), WriteIndexes (CreateIndex), ExecuteNumscript
 	// (mapped stored/dynamic scripts) and WriteMetadata (metadata and cursor save in Apply),
 	// WriteQuery (CreatePreparedQuery), and ReadQuery (AnalyzeNumscript before
 	// provisioning stored templates). Discovery is public. The list is owned
@@ -96,6 +96,7 @@ var (
 	connectivityLedgerScopes = []string{
 		"ledger:ReadAccount",
 		"ledger:WriteLedger",
+		"ledger:WriteIndexes",
 		"ledger:WriteMetadata",
 		"ledger:WriteQuery",
 		"ledger:ExecuteNumscript",
