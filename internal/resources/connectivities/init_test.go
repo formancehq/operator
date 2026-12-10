@@ -287,7 +287,7 @@ func TestEnsureLedgerCredentialsCreatesScopedCredentialAndReportsPending(t *test
 	}
 	scopes, _, _ := unstructured.NestedStringSlice(got.Object, "spec", "scopes")
 	wantScopes := []string{
-		"ledger:ReadAccount", "ledger:WriteLedger", "ledger:WriteMetadata",
+		"ledger:ReadAccount", "ledger:WriteLedger", "ledger:WriteIndexes", "ledger:WriteMetadata",
 		"ledger:WriteQuery", "ledger:ExecuteNumscript", "ledger:ReadQuery",
 	}
 	if !slices.Equal(scopes, wantScopes) {
@@ -407,6 +407,10 @@ func TestEnsureLedgerCredentialsMigratesLegacyScopes(t *testing.T) {
 			"ledger:AccountRead", "ledger:LedgerWrite", "ledger:TransactionWrite",
 			"ledger:MetadataWrite", "ledger:QueryWrite",
 		}},
+		{name: "six grants before WriteIndexes", scopes: []string{
+			"ledger:ReadAccount", "ledger:WriteLedger", "ledger:WriteMetadata",
+			"ledger:WriteQuery", "ledger:ExecuteNumscript", "ledger:ReadQuery",
+		}},
 		{name: "six grants before ExecuteNumscript", scopes: []string{
 			"ledger:ReadAccount", "ledger:WriteLedger", "ledger:WriteTransaction",
 			"ledger:WriteMetadata", "ledger:WriteQuery", "ledger:ReadQuery",
@@ -438,7 +442,7 @@ func TestEnsureLedgerCredentialsMigratesLegacyScopes(t *testing.T) {
 			}
 			scopes, _, _ := unstructured.NestedStringSlice(got.Object, "spec", "scopes")
 			want := []string{
-				"ledger:ReadAccount", "ledger:WriteLedger", "ledger:WriteMetadata",
+				"ledger:ReadAccount", "ledger:WriteLedger", "ledger:WriteIndexes", "ledger:WriteMetadata",
 				"ledger:WriteQuery", "ledger:ExecuteNumscript", "ledger:ReadQuery",
 			}
 			if !slices.Equal(scopes, want) {
