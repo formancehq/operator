@@ -86,7 +86,7 @@ While we have some basic types (string, number, bool ...), we also have some com
 | gateway.dns.public.record-type                                                           | string | CNAME                                                                                                                                                                                                                  | DNS record type (e.g., CNAME, A, AAAA)                                                                                                                                                                                           |
 | gateway.dns.public.provider-specific                                                     | Map    | alias=true,aws/target-hosted-zone=same-zone                                                                                                                                                                            | Provider-specific DNS settings for public endpoints                                                                                                                                                                              |
 | gateway.dns.public.annotations                                                           | Map    |                                                                                                                                                                                                                        | Annotations to add to the public DNSEndpoint resource                                                                                                                                                                            |
-| networkpolicies.enabled                                                                  | bool   | true                                                                                                                                                                                                                   | Allow all traffic within a Stack namespace and accept cross-namespace ingress only through the Gateway (default: false)                                                                                                             |
+| networkpolicies.enabled                                                                  | bool   | true                                                                                                                                                                                                                   | Allow traffic within a Stack namespace, restrict the Ledger v2 worker gRPC port to the Ledger API, and accept cross-namespace ingress only through the Gateway (default: false)                                                     |
 
 ### Postgres URI format
 
@@ -459,7 +459,8 @@ The external-dns operator must be installed in your cluster for DNS endpoints to
 
 The Operator can create Kubernetes NetworkPolicies to isolate incoming traffic in a Stack namespace. This setting is disabled by default. When enabled:
 
-- All pods in the same namespace can communicate on all ports.
+- All pods in the same namespace can communicate on all ports, except the Ledger v2 worker.
+- Only the Ledger API pods can reach the Ledger v2 worker, on its gRPC port `8081`.
 - Pods in other namespaces can reach only the Gateway, on TCP port `8080`.
 - Direct ingress from other namespaces to Ledger, Payments, Auth, and other pods is blocked.
 
@@ -483,16 +484,19 @@ spec:
 
 #### Created NetworkPolicies
 
-When enabled, two NetworkPolicies are created in the Stack namespace:
+When enabled, these NetworkPolicies are created in the Stack namespace:
 
 | Name | Effect |
 |------|--------|
-| `allow-same-namespace` | Selects all pods and allows ingress from any pod in the same namespace, on all ports |
+| `allow-same-namespace` | Selects all pods and allows ingress from any pod in the same namespace, on all ports. If the Stack has a Ledger, it selects all pods except those labeled `app.kubernetes.io/name: ledger-worker` |
 | `allow-gateway-ingress` | Allows ingress from all sources to TCP port `8080` on pods labeled `app.kubernetes.io/name: gateway` |
+| `allow-ledger-worker-grpc` | Created only if the Stack has a Ledger. Selects pods labeled `app.kubernetes.io/name: ledger-worker` and allows ingress only from pods labeled `app.kubernetes.io/name: ledger` in the same namespace, on TCP port `8081` |
 
-The `allow-same-namespace` policy makes all pods ingress-isolated. Its source selector contains only `podSelector: {}`, with no namespace selector, so it allows only pods from its own namespace. The Gateway policy adds an exception for TCP port `8080`; it has no source selector.
+The `allow-same-namespace` policy makes the selected pods ingress-isolated. Its source selector contains only `podSelector: {}`, with no namespace selector, so it allows only pods from its own namespace. The Gateway policy adds an exception for TCP port `8080`; it has no source selector.
 
-On reconciliation, the Operator replaces the previous Stack ingress policies with these two policies and removes the obsolete policies.
+NetworkPolicies are additive: a narrower rule cannot restrict a pod that `allow-same-namespace` still selects. The Ledger v2 worker serves an unauthenticated gRPC Replication service on port `8081`, so the Operator removes it from `allow-same-namespace` and selects it only with `allow-ledger-worker-grpc`. The worker policy is created before the local rule excludes the worker, and the local rule selects the worker again before the worker policy is removed. The worker is therefore always covered by an ingress policy. See [Ledger](../04-Modules/03-Ledger.md#worker-grpc-network-access).
+
+On reconciliation, the Operator replaces the previous Stack ingress policies with these policies and removes the obsolete policies.
 
 :::warning
 Kubernetes NetworkPolicies are additive. Another ingress policy can permit additional sources or ports. These Stack policies do not remove unrelated policies or change egress policies, including any policies created by a separate Ledger Operator.

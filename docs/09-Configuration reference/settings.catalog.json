@@ -610,7 +610,7 @@
       "key": "networkpolicies.enabled",
       "valueType": "bool",
       "sources": [
-        "internal/resources/stacks/networkpolicies.go:26"
+        "internal/resources/stacks/networkpolicies.go:38"
       ]
     },
     {
