@@ -5,6 +5,7 @@ Formance Connectivity requires:
 - **Gateway**: Connectivity reaches the Ledger gRPC API through the stack gateway. The Operator waits for a Gateway on the stack before it provisions the delegated resource.
 - **Ledger operator**: its Credentials CRD and controller must support `spec.superuser`. Install the compatible Ledger operator and CRD before deploying this Operator.
 - **Connectivity operator**: the module delegates the actual workload to a `connectivity.formance.com/Connectivity` resource; the Connectivity v1 CRDs (`v1.0.0-alpha.1` or later) must be installed on the cluster.
+- **PostgreSQL** (optional): see [PostgreSQL storage](#postgresql-storage-optional).
 
 ## Connectivity Object
 
@@ -24,6 +25,32 @@ spec:
 The Operator provisions the delegated resource bound to the stack ledger, and exposes the companion `connectivity-api` service through the stack gateway under `/api/connectivity`. The delegated resource receives:
 - the in-cluster gateway address `gateway:8080` as its Ledger gRPC address. The gateway listener serves h2c, so no `ledgerTLS` is set. The gateway routes `ledger.BucketService` to the ledger and handles the ledger TLS itself.
 - an Ed25519 credential registered on the ledger. The gateway forwards it unchanged to the ledger, which verifies it.
+
+## PostgreSQL storage (optional)
+
+Connectivity Core uses PostgreSQL storage only when the stack resolves a `postgres.connectivity.uri` Setting. The `postgres.*.uri` wildcard also matches. Without such a Setting, the Operator creates no `Database` and leaves `spec.storage` and `spec.serviceAccountName` unset on the delegated resource.
+
+When the Setting resolves, the Operator:
+1. reads the `connectivity.formance.com` Connectivity CRD. If its served `v1alpha1` schema lacks a field the configuration needs (`spec.storage.postgresql`, plus `spec.storage.postgresql.auth.password` for an inline password, or `spec.serviceAccountName` and `spec.storage.postgresql.aws.iam` for IAM), the Operator creates no `Database`, logs the reason, and reports a `ConnectivityStorage` condition with reason `StorageUnsupported` naming the missing fields. The module stays ready and Connectivity runs without PostgreSQL storage.
+2. when a ServiceAccount is configured, copies it into the stack namespace through a `ResourceReference` named `<connectivity>-connectivity-service-account`, and waits for it.
+3. creates a `Database` for the `connectivity` service, like the other modules, and waits until it is ready. Until then the module reports `StoragePending`.
+4. writes `spec.storage.postgresql` from the ready `Database`:
+
+| `spec.storage.postgresql` field | Source |
+|---|---|
+| `host`, `port` | URI host and port; `port` defaults to `5432` |
+| `database` | the provisioned database name (`<stack>-connectivity`) |
+| `additionalArgs` | URI query without the Operator parameters (`secret`, `awsRole`, `secretCredentialsEncoding`); `disableSSLMode=true` becomes `sslmode=disable` |
+| `auth.usernameSecretKeyRef`, `auth.passwordSecretKeyRef` | `?secret=<name>`: the `username` and `password` keys of that Secret |
+| `auth.username`, `auth.password` | inline `user:password` in the URI, URL-decoded |
+| `aws.iam`, `auth.username` | a configured ServiceAccount (see below): IAM authentication with the inline URI username; a URI without an inline username is rejected |
+| `connectionPool` | `modules.connectivity.database.connection-pool`: `max-open` → `maxOpenConns`, `max-idle` → `maxIdleConns`, `max-idle-time` → `connMaxIdleTime`, `max-lifetime` → `connMaxLifetime` |
+
+Connectivity Core passes Secret values to PostgreSQL as is, so a `?secret=` Secret must hold the raw username and password, as with `secretCredentialsEncoding=raw`. URL-encoded values are not decoded. An inline password is stored in plain text in the delegated resource; use `?secret=` to keep it in a Secret.
+
+The Core ServiceAccount is the `modules.connectivity.service-account` Setting when it resolves, otherwise `aws.service-account`. The Operator references it by name in `spec.serviceAccountName` and creates or annotates nothing: the ServiceAccount must exist with the stack label, like for the other modules, and carry its IAM role annotation. Either key enables `aws.iam`. Both keys apply only with PostgreSQL storage.
+
+The Operator does not run a migration Job and does not set `autoUpgrade`: Core migrates its schema itself by default. `Database` deletion and the `clear-database` Setting behave as for the other modules. Removing the Setting removes `spec.storage` and `spec.serviceAccountName` from the delegated resource but keeps the `Database`.
 
 ## API authentication
 

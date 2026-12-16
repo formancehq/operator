@@ -1161,6 +1161,9 @@ func newReconcileTestContext(t *testing.T, objs ...client.Object) credsTestConte
 	if err := appsv1.AddToScheme(s); err != nil {
 		t.Fatalf("add apps v1 to scheme: %v", err)
 	}
+	if err := apiextensionsv1.AddToScheme(s); err != nil {
+		t.Fatalf("add apiextensions v1 to scheme: %v", err)
+	}
 	s.AddKnownTypeWithName(connectivityGVK, &unstructured.Unstructured{})
 	s.AddKnownTypeWithName(connectivityGVK.GroupVersion().WithKind(connectivityGVK.Kind+"List"), &unstructured.UnstructuredList{})
 	s.AddKnownTypeWithName(ledgerCredentialsGVK, &unstructured.Unstructured{})

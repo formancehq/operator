@@ -325,6 +325,19 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", message)
 	}
 
+	// Optional PostgreSQL store: only stacks resolving postgres.connectivity.uri
+	// get a Database and spec.storage. Core migrates its schema itself, so no
+	// migration Job is rendered.
+	storage, storagePending, err := resolveConnectivityStorage(ctx, stack, connectivity)
+	if err != nil {
+		setCondition(connectivity, metav1.ConditionFalse, "StorageResolveFailed", err.Error())
+		return err
+	}
+	if storagePending != "" {
+		setCondition(connectivity, metav1.ConditionFalse, "StoragePending", storagePending)
+		return NewPendingError().WithMessage("%s", storagePending)
+	}
+
 	object := &unstructured.Unstructured{}
 	object.SetGroupVersionKind(connectivityGVK)
 	object.SetNamespace(stack.Name)
@@ -363,6 +376,9 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 			return err
 		}
 		if err := applyConnectivityMonitoring(object, monitoringConfiguration); err != nil {
+			return err
+		}
+		if err := applyConnectivityStorage(object, storage); err != nil {
 			return err
 		}
 		// Keep key ID and signing seed on the same Ledger-distributed Secret.
@@ -1347,6 +1363,8 @@ func connectivityReconcilerOptions() []ReconcilerOption[*v1beta1.Connectivity] {
 	return []ReconcilerOption[*v1beta1.Connectivity]{
 		WithFinalizer[*v1beta1.Connectivity]("delete-ledger-credentials", deleteLedgerCredentials),
 		WithOwn[*v1beta1.Connectivity](&v1beta1.GatewayHTTPAPI{}),
+		WithOwn[*v1beta1.Connectivity](&v1beta1.Database{}),
+		WithOwn[*v1beta1.Connectivity](&v1beta1.ResourceReference{}),
 		withConnectivityClusterWatch(),
 		withLedgerCredentialsWatch(),
 		WithWatchSettings[*v1beta1.Connectivity](),
