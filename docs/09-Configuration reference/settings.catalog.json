@@ -593,6 +593,39 @@
       ]
     },
     {
+      "key": "modules.connectivity.database.connection-pool",
+      "valueType": "object",
+      "objectType": "connectivityConnectionPool",
+      "objectFields": [
+        {
+          "name": "max-idle",
+          "type": "string"
+        },
+        {
+          "name": "max-idle-time",
+          "type": "string"
+        },
+        {
+          "name": "max-open",
+          "type": "string"
+        },
+        {
+          "name": "max-lifetime",
+          "type": "string"
+        }
+      ],
+      "sources": [
+        "internal/resources/connectivities/storage.go:300"
+      ]
+    },
+    {
+      "key": "modules.connectivity.service-account",
+      "valueType": "string",
+      "sources": [
+        "internal/resources/connectivities/storage.go:134"
+      ]
+    },
+    {
       "key": "namespace.annotations",
       "valueType": "map[string]string",
       "sources": [
@@ -717,6 +750,13 @@
       "valueType": "uri",
       "sources": [
         "internal/resources/databases/init.go:50"
+      ]
+    },
+    {
+      "key": "postgres.connectivity.uri",
+      "valueType": "uri",
+      "sources": [
+        "internal/resources/connectivities/storage.go:68"
       ]
     },
     {
