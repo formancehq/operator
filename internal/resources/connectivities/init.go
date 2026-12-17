@@ -36,7 +36,6 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -297,11 +296,6 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		setCondition(connectivity, metav1.ConditionFalse, "ImageResolveFailed", err.Error())
 		return err
 	}
-	apiImage, err := registries.GetFormanceImage(ctx, stack, "connectivity-api", version)
-	if err != nil {
-		setCondition(connectivity, metav1.ConditionFalse, "APIImageResolveFailed", err.Error())
-		return err
-	}
 
 	// Collector-aware OTEL configuration, embedded inline in spec.monitoring.
 	monitoringConfiguration, err := settings.GetOpenTelemetryConfiguration(ctx, stack.Name, "connectivity")
@@ -330,9 +324,7 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 	object.SetGroupVersionKind(connectivityGVK)
 	object.SetNamespace(stack.Name)
 	object.SetName(connectivityDelegatedName)
-	var persistedSpec any
 	operation, err := controllerutil.CreateOrUpdate(ctx, ctx.GetClient(), object, func() error {
-		persistedSpec = runtime.DeepCopyJSONValue(object.Object["spec"])
 		if err := controllerutil.SetControllerReference(connectivity, object, ctx.GetScheme()); err != nil {
 			return err
 		}
@@ -349,17 +341,8 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		if err := unstructured.SetNestedSlice(object.Object, pullSecretsToUnstructured(image.PullSecrets), "spec", "imagePullSecrets"); err != nil {
 			return err
 		}
-		// connectivity-api companion is always enabled; its image is resolved
-		// through the same registry translation so it is pullable on rewritten
-		// registries (the connectivity operator would otherwise default to
-		// ghcr.io/formancehq/connectivity-api:latest).
+		// The Connectivity operator derives the API image and pull secrets from the Core image configuration.
 		if err := unstructured.SetNestedField(object.Object, true, "spec", "api", "enabled"); err != nil {
-			return err
-		}
-		if err := unstructured.SetNestedField(object.Object, apiImage.GetFullImageName(), "spec", "api", "image"); err != nil {
-			return err
-		}
-		if err := unstructured.SetNestedSlice(object.Object, pullSecretsToUnstructured(apiImage.PullSecrets), "spec", "api", "imagePullSecrets"); err != nil {
 			return err
 		}
 		if _, err := applyConnectivityAPIAuth(object, apiAuth); err != nil {
@@ -382,7 +365,7 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return err
 	}
 
-	if delegatedSpecChanged(operation, persistedSpec, object) {
+	if operation != controllerutil.OperationResultNone {
 		message := "waiting for the delegated Connectivity to observe its updated specification"
 		if err := revokeGatewayHTTPAPI(ctx, connectivity); err != nil {
 			setCondition(connectivity, metav1.ConditionFalse, "GatewayRevokeFailed", err.Error())
@@ -928,25 +911,6 @@ func deleteLedgerCredentials(ctx Context, connectivity *v1beta1.Connectivity) er
 	}
 	uid := cred.GetUID()
 	return ignoreAbsent(ctx.GetClient().Delete(ctx, cred, client.Preconditions{UID: &uid}))
-}
-
-// delegatedSpecChanged reports whether CreateOrUpdate changed the persisted
-// spec of the delegated Connectivity. An Update result alone is not enough: the
-// operator also writes fields that newer connectivity CRDs no longer declare
-// (spec.api.image, spec.api.imagePullSecrets), the API server prunes them, and
-// every reconcile then sees a difference and issues an Update that leaves the
-// stored spec unchanged. Comparing the stored spec before the mutation with the
-// spec returned by the API server keeps such no-op updates from holding the
-// Connectivity pending and its GatewayHTTPAPI revoked forever.
-func delegatedSpecChanged(operation controllerutil.OperationResult, persistedSpec any, object *unstructured.Unstructured) bool {
-	switch operation {
-	case controllerutil.OperationResultNone:
-		return false
-	case controllerutil.OperationResultUpdated:
-		return !reflect.DeepEqual(persistedSpec, object.Object["spec"])
-	default:
-		return true
-	}
 }
 
 func connectivityResourceReady(object *unstructured.Unstructured) (bool, string) {

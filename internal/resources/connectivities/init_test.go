@@ -43,7 +43,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -3569,11 +3568,9 @@ func TestConnectivityReconcileKeepsGatewayClosedUntilAPIAuthRollout(t *testing.T
 	}
 }
 
-// Given a connectivity CRD that no longer declares spec.api.image and
-// spec.api.imagePullSecrets, the API server prunes both fields on every write.
-// When the delegated Connectivity is ready and the API has rolled out, Then the
-// no-op Update caused by the pruned fields must not hold the Connectivity
-// pending, and the GatewayHTTPAPI must be exposed and stay exposed.
+// Newer Connectivity CRDs prune the legacy API image configuration. Once the
+// delegated resource is ready, reconciliation exposes the route without
+// submitting updates that would only reintroduce the pruned fields.
 func TestConnectivityReconcileExposesGatewayWhenCRDPrunesWrittenFields(t *testing.T) {
 	previous := connectivityAvailable
 	connectivityAvailable = true
@@ -3673,38 +3670,12 @@ func TestConnectivityReconcileExposesGatewayWhenCRDPrunesWrittenFields(t *testin
 		if err := Reconcile(ctx, stack, connectivity, "v1.0.0"); err != nil {
 			t.Fatalf("Reconcile() attempt %d returned %v, want the ready Connectivity exposed", attempt, err)
 		}
-		if delegatedUpdates == updatesBefore {
-			t.Fatalf("test setup: attempt %d did not issue the no-op Update caused by the pruned fields", attempt)
+		if delegatedUpdates != updatesBefore {
+			t.Fatalf("attempt %d updated the delegated Connectivity despite an unchanged spec", attempt)
 		}
 		if !gatewayHTTPAPIExists(t, base, stack.Name) {
 			t.Fatalf("GatewayHTTPAPI is not exposed after attempt %d", attempt)
 		}
-	}
-}
-
-func TestDelegatedSpecChanged(t *testing.T) {
-	spec := map[string]any{"ledgerAddress": "gateway:8080", "api": map[string]any{"enabled": true}}
-	withSpec := func(value any) *unstructured.Unstructured {
-		return &unstructured.Unstructured{Object: map[string]any{"spec": value}}
-	}
-	for _, tc := range []struct {
-		name      string
-		operation controllerutil.OperationResult
-		persisted any
-		stored    any
-		want      bool
-	}{
-		{"none", controllerutil.OperationResultNone, spec, spec, false},
-		{"created", controllerutil.OperationResultCreated, nil, spec, true},
-		{"updated with an unchanged stored spec", controllerutil.OperationResultUpdated, spec, runtime.DeepCopyJSONValue(spec), false},
-		{"updated with a changed stored spec", controllerutil.OperationResultUpdated, spec,
-			map[string]any{"ledgerAddress": "gateway:9090", "api": map[string]any{"enabled": true}}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := delegatedSpecChanged(tc.operation, tc.persisted, withSpec(tc.stored)); got != tc.want {
-				t.Fatalf("delegatedSpecChanged() = %v, want %v", got, tc.want)
-			}
-		})
 	}
 }
 
