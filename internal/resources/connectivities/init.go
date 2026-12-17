@@ -296,11 +296,6 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		setCondition(connectivity, metav1.ConditionFalse, "ImageResolveFailed", err.Error())
 		return err
 	}
-	apiImage, err := registries.GetFormanceImage(ctx, stack, "connectivity-api", version)
-	if err != nil {
-		setCondition(connectivity, metav1.ConditionFalse, "APIImageResolveFailed", err.Error())
-		return err
-	}
 
 	// Collector-aware OTEL configuration, embedded inline in spec.monitoring.
 	monitoringConfiguration, err := settings.GetOpenTelemetryConfiguration(ctx, stack.Name, "connectivity")
@@ -346,17 +341,8 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		if err := unstructured.SetNestedSlice(object.Object, pullSecretsToUnstructured(image.PullSecrets), "spec", "imagePullSecrets"); err != nil {
 			return err
 		}
-		// connectivity-api companion is always enabled; its image is resolved
-		// through the same registry translation so it is pullable on rewritten
-		// registries (the connectivity operator would otherwise default to
-		// ghcr.io/formancehq/connectivity-api:latest).
+		// The Connectivity operator derives the API image and pull secrets from the Core image configuration.
 		if err := unstructured.SetNestedField(object.Object, true, "spec", "api", "enabled"); err != nil {
-			return err
-		}
-		if err := unstructured.SetNestedField(object.Object, apiImage.GetFullImageName(), "spec", "api", "image"); err != nil {
-			return err
-		}
-		if err := unstructured.SetNestedSlice(object.Object, pullSecretsToUnstructured(apiImage.PullSecrets), "spec", "api", "imagePullSecrets"); err != nil {
 			return err
 		}
 		if _, err := applyConnectivityAPIAuth(object, apiAuth); err != nil {

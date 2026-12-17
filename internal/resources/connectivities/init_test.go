@@ -3568,6 +3568,117 @@ func TestConnectivityReconcileKeepsGatewayClosedUntilAPIAuthRollout(t *testing.T
 	}
 }
 
+// Newer Connectivity CRDs prune the legacy API image configuration. Once the
+// delegated resource is ready, reconciliation exposes the route without
+// submitting updates that would only reintroduce the pruned fields.
+func TestConnectivityReconcileExposesGatewayWhenCRDPrunesWrittenFields(t *testing.T) {
+	previous := connectivityAvailable
+	connectivityAvailable = true
+	t.Cleanup(func() { connectivityAvailable = previous })
+
+	ledger, credentials := newReadyLedgerPrerequisites()
+	base := newReconcileTestContext(t, ledger, credentials, newStackGateway("stack0"))
+	pruneRemovedAPIFields := func(object client.Object) {
+		delegated, ok := object.(*unstructured.Unstructured)
+		if !ok || delegated.GroupVersionKind() != connectivityGVK {
+			return
+		}
+		unstructured.RemoveNestedField(delegated.Object, "spec", "api", "image")
+		unstructured.RemoveNestedField(delegated.Object, "spec", "api", "imagePullSecrets")
+	}
+	delegatedUpdates := 0
+	pruningClient := interceptor.NewClient(base.client.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.CreateOption) error {
+			pruneRemovedAPIFields(object)
+			return c.Create(ctx, object, opts...)
+		},
+		Update: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+			if object.GetObjectKind().GroupVersionKind() == connectivityGVK {
+				delegatedUpdates++
+			}
+			pruneRemovedAPIFields(object)
+			return c.Update(ctx, object, opts...)
+		},
+	})
+	ctx := credsTestContext{
+		Context:   context.Background(),
+		client:    pruningClient,
+		apiReader: base.client,
+		scheme:    base.scheme,
+	}
+	stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "stack0", UID: types.UID("stack-uid")}}
+	connectivity := &v1beta1.Connectivity{ObjectMeta: metav1.ObjectMeta{Name: "stack0", UID: types.UID("connectivity-uid")}}
+	connectivity.Spec.Stack = stack.Name
+
+	if err := Reconcile(ctx, stack, connectivity, "v1.0.0"); !core.IsApplicationError(err) {
+		t.Fatalf("initial Reconcile() returned %v, want pending after creating the delegated resource", err)
+	}
+	delegated := newDelegatedConnectivity(stack.Name)
+	if err := ctx.GetClient().Get(ctx, client.ObjectKeyFromObject(delegated), delegated); err != nil {
+		t.Fatalf("get delegated Connectivity: %v", err)
+	}
+	if _, found, _ := unstructured.NestedFieldNoCopy(delegated.Object, "spec", "api", "image"); found {
+		t.Fatal("test setup: spec.api.image must be pruned from the stored delegated Connectivity")
+	}
+	delegated.SetUID(types.UID("delegated-connectivity-uid"))
+	_ = unstructured.SetNestedField(delegated.Object, "Ready", "status", "phase")
+	if err := base.client.Update(ctx, delegated); err != nil {
+		t.Fatalf("mark delegated Connectivity ready: %v", err)
+	}
+
+	controller := true
+	replicas := int32(1)
+	apiDeployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:  stack.Name,
+			Name:       "connectivity-api",
+			UID:        types.UID("connectivity-api-deployment-uid"),
+			Generation: 1,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: connectivityGVK.GroupVersion().String(),
+				Kind:       connectivityGVK.Kind,
+				Name:       connectivityDelegatedName,
+				UID:        delegated.GetUID(),
+				Controller: &controller,
+			}},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &replicas,
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name: "api",
+				Env:  []corev1.EnvVar{{Name: "AUTH_ENABLED", Value: "false"}},
+			}}}},
+		},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1,
+			Replicas:           1,
+			UpdatedReplicas:    1,
+			ReadyReplicas:      1,
+			AvailableReplicas:  1,
+		},
+	}
+	makeConnectivityAPIDeploymentRoutable(apiDeployment)
+	if err := base.client.Create(ctx, apiDeployment); err != nil {
+		t.Fatalf("create ready API Deployment: %v", err)
+	}
+	if err := base.client.Create(ctx, newConnectivityAPIService(delegated)); err != nil {
+		t.Fatalf("create connectivity API Service: %v", err)
+	}
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		updatesBefore := delegatedUpdates
+		if err := Reconcile(ctx, stack, connectivity, "v1.0.0"); err != nil {
+			t.Fatalf("Reconcile() attempt %d returned %v, want the ready Connectivity exposed", attempt, err)
+		}
+		if delegatedUpdates != updatesBefore {
+			t.Fatalf("attempt %d updated the delegated Connectivity despite an unchanged spec", attempt)
+		}
+		if !gatewayHTTPAPIExists(t, base, stack.Name) {
+			t.Fatalf("GatewayHTTPAPI is not exposed after attempt %d", attempt)
+		}
+	}
+}
+
 func TestConnectivityReconcileClearsAPIAuthWhenStackHasNoAuth(t *testing.T) {
 	previous := connectivityAvailable
 	connectivityAvailable = true

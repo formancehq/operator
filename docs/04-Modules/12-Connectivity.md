@@ -25,6 +25,8 @@ The Operator provisions the delegated resource bound to the stack ledger, and ex
 - the in-cluster gateway address `gateway:8080` as its Ledger gRPC address. The gateway listener serves h2c, so no `ledgerTLS` is set. The gateway routes `ledger.BucketService` to the ledger and handles the ledger TLS itself.
 - an Ed25519 credential registered on the ledger. The gateway forwards it unchanged to the ledger, which verifies it.
 
+The Connectivity operator derives the API image and pull secrets from the delegated Core image configuration.
+
 ## API authentication
 
 When the stack has an **Auth** module, the `connectivity-api` is protected like the other stack modules: it validates OIDC bearer tokens against the stack auth issuer. Without an Auth module on the stack, the API runs unauthenticated.
