@@ -31,6 +31,8 @@ When the stack has an **Auth** module, the `connectivity-api` is protected like 
 
 The public gateway route is exposed only after the Operator has verified that the delegated API Deployment and Service match the desired authentication state, including an explicitly unauthenticated state. The route is temporarily revoked while that rollout is changing or cannot be verified, so the module fails closed at the cost of brief API unavailability during those transitions.
 
+The Operator also waits after creating the delegated Connectivity or changing its stored specification. If the installed Connectivity CRD drops unsupported fields and the stored specification stays the same, reconciliation proceeds to the usual readiness and authentication checks.
+
 During reconciliation, the Operator may adopt same-name ownerless delegated Connectivity and Ledger Credentials resources by setting the expected controller reference, after which it manages their desired state and lifecycle. A resource already controlled by another object is rejected. During teardown, direct reads delete only resources whose controller ownership matches the current Connectivity chain; resources that are foreign-owned or ownerless at that point are preserved. Deletes use UID preconditions so a same-name replacement cannot be removed accidentally. This contract also applies to the scoped Ledger credential.
 
 ## Ledger credential

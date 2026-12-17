@@ -43,6 +43,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -3565,6 +3566,145 @@ func TestConnectivityReconcileKeepsGatewayClosedUntilAPIAuthRollout(t *testing.T
 	}
 	if !gatewayHTTPAPIExists(t, ctx, stack.Name) {
 		t.Fatal("GatewayHTTPAPI was not restored after the authenticated rollout completed")
+	}
+}
+
+// Given a connectivity CRD that no longer declares spec.api.image and
+// spec.api.imagePullSecrets, the API server prunes both fields on every write.
+// When the delegated Connectivity is ready and the API has rolled out, Then the
+// no-op Update caused by the pruned fields must not hold the Connectivity
+// pending, and the GatewayHTTPAPI must be exposed and stay exposed.
+func TestConnectivityReconcileExposesGatewayWhenCRDPrunesWrittenFields(t *testing.T) {
+	previous := connectivityAvailable
+	connectivityAvailable = true
+	t.Cleanup(func() { connectivityAvailable = previous })
+
+	ledger, credentials := newReadyLedgerPrerequisites()
+	base := newReconcileTestContext(t, ledger, credentials, newStackGateway("stack0"))
+	pruneRemovedAPIFields := func(object client.Object) {
+		delegated, ok := object.(*unstructured.Unstructured)
+		if !ok || delegated.GroupVersionKind() != connectivityGVK {
+			return
+		}
+		unstructured.RemoveNestedField(delegated.Object, "spec", "api", "image")
+		unstructured.RemoveNestedField(delegated.Object, "spec", "api", "imagePullSecrets")
+	}
+	delegatedUpdates := 0
+	pruningClient := interceptor.NewClient(base.client.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.CreateOption) error {
+			pruneRemovedAPIFields(object)
+			return c.Create(ctx, object, opts...)
+		},
+		Update: func(ctx context.Context, c client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+			if object.GetObjectKind().GroupVersionKind() == connectivityGVK {
+				delegatedUpdates++
+			}
+			pruneRemovedAPIFields(object)
+			return c.Update(ctx, object, opts...)
+		},
+	})
+	ctx := credsTestContext{
+		Context:   context.Background(),
+		client:    pruningClient,
+		apiReader: base.client,
+		scheme:    base.scheme,
+	}
+	stack := &v1beta1.Stack{ObjectMeta: metav1.ObjectMeta{Name: "stack0", UID: types.UID("stack-uid")}}
+	connectivity := &v1beta1.Connectivity{ObjectMeta: metav1.ObjectMeta{Name: "stack0", UID: types.UID("connectivity-uid")}}
+	connectivity.Spec.Stack = stack.Name
+
+	if err := Reconcile(ctx, stack, connectivity, "v1.0.0"); !core.IsApplicationError(err) {
+		t.Fatalf("initial Reconcile() returned %v, want pending after creating the delegated resource", err)
+	}
+	delegated := newDelegatedConnectivity(stack.Name)
+	if err := ctx.GetClient().Get(ctx, client.ObjectKeyFromObject(delegated), delegated); err != nil {
+		t.Fatalf("get delegated Connectivity: %v", err)
+	}
+	if _, found, _ := unstructured.NestedFieldNoCopy(delegated.Object, "spec", "api", "image"); found {
+		t.Fatal("test setup: spec.api.image must be pruned from the stored delegated Connectivity")
+	}
+	delegated.SetUID(types.UID("delegated-connectivity-uid"))
+	_ = unstructured.SetNestedField(delegated.Object, "Ready", "status", "phase")
+	if err := base.client.Update(ctx, delegated); err != nil {
+		t.Fatalf("mark delegated Connectivity ready: %v", err)
+	}
+
+	controller := true
+	replicas := int32(1)
+	apiDeployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:  stack.Name,
+			Name:       "connectivity-api",
+			UID:        types.UID("connectivity-api-deployment-uid"),
+			Generation: 1,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: connectivityGVK.GroupVersion().String(),
+				Kind:       connectivityGVK.Kind,
+				Name:       connectivityDelegatedName,
+				UID:        delegated.GetUID(),
+				Controller: &controller,
+			}},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &replicas,
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name: "api",
+				Env:  []corev1.EnvVar{{Name: "AUTH_ENABLED", Value: "false"}},
+			}}}},
+		},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1,
+			Replicas:           1,
+			UpdatedReplicas:    1,
+			ReadyReplicas:      1,
+			AvailableReplicas:  1,
+		},
+	}
+	makeConnectivityAPIDeploymentRoutable(apiDeployment)
+	if err := base.client.Create(ctx, apiDeployment); err != nil {
+		t.Fatalf("create ready API Deployment: %v", err)
+	}
+	if err := base.client.Create(ctx, newConnectivityAPIService(delegated)); err != nil {
+		t.Fatalf("create connectivity API Service: %v", err)
+	}
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		updatesBefore := delegatedUpdates
+		if err := Reconcile(ctx, stack, connectivity, "v1.0.0"); err != nil {
+			t.Fatalf("Reconcile() attempt %d returned %v, want the ready Connectivity exposed", attempt, err)
+		}
+		if delegatedUpdates == updatesBefore {
+			t.Fatalf("test setup: attempt %d did not issue the no-op Update caused by the pruned fields", attempt)
+		}
+		if !gatewayHTTPAPIExists(t, base, stack.Name) {
+			t.Fatalf("GatewayHTTPAPI is not exposed after attempt %d", attempt)
+		}
+	}
+}
+
+func TestDelegatedSpecChanged(t *testing.T) {
+	spec := map[string]any{"ledgerAddress": "gateway:8080", "api": map[string]any{"enabled": true}}
+	withSpec := func(value any) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{"spec": value}}
+	}
+	for _, tc := range []struct {
+		name      string
+		operation controllerutil.OperationResult
+		persisted any
+		stored    any
+		want      bool
+	}{
+		{"none", controllerutil.OperationResultNone, spec, spec, false},
+		{"created", controllerutil.OperationResultCreated, nil, spec, true},
+		{"updated with an unchanged stored spec", controllerutil.OperationResultUpdated, spec, runtime.DeepCopyJSONValue(spec), false},
+		{"updated with a changed stored spec", controllerutil.OperationResultUpdated, spec,
+			map[string]any{"ledgerAddress": "gateway:9090", "api": map[string]any{"enabled": true}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := delegatedSpecChanged(tc.operation, tc.persisted, withSpec(tc.stored)); got != tc.want {
+				t.Fatalf("delegatedSpecChanged() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

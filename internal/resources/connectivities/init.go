@@ -36,6 +36,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -329,7 +330,9 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 	object.SetGroupVersionKind(connectivityGVK)
 	object.SetNamespace(stack.Name)
 	object.SetName(connectivityDelegatedName)
+	var persistedSpec any
 	operation, err := controllerutil.CreateOrUpdate(ctx, ctx.GetClient(), object, func() error {
+		persistedSpec = runtime.DeepCopyJSONValue(object.Object["spec"])
 		if err := controllerutil.SetControllerReference(connectivity, object, ctx.GetScheme()); err != nil {
 			return err
 		}
@@ -379,7 +382,7 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return err
 	}
 
-	if operation != controllerutil.OperationResultNone {
+	if delegatedSpecChanged(operation, persistedSpec, object) {
 		message := "waiting for the delegated Connectivity to observe its updated specification"
 		if err := revokeGatewayHTTPAPI(ctx, connectivity); err != nil {
 			setCondition(connectivity, metav1.ConditionFalse, "GatewayRevokeFailed", err.Error())
@@ -925,6 +928,25 @@ func deleteLedgerCredentials(ctx Context, connectivity *v1beta1.Connectivity) er
 	}
 	uid := cred.GetUID()
 	return ignoreAbsent(ctx.GetClient().Delete(ctx, cred, client.Preconditions{UID: &uid}))
+}
+
+// delegatedSpecChanged reports whether CreateOrUpdate changed the persisted
+// spec of the delegated Connectivity. An Update result alone is not enough: the
+// operator also writes fields that newer connectivity CRDs no longer declare
+// (spec.api.image, spec.api.imagePullSecrets), the API server prunes them, and
+// every reconcile then sees a difference and issues an Update that leaves the
+// stored spec unchanged. Comparing the stored spec before the mutation with the
+// spec returned by the API server keeps such no-op updates from holding the
+// Connectivity pending and its GatewayHTTPAPI revoked forever.
+func delegatedSpecChanged(operation controllerutil.OperationResult, persistedSpec any, object *unstructured.Unstructured) bool {
+	switch operation {
+	case controllerutil.OperationResultNone:
+		return false
+	case controllerutil.OperationResultUpdated:
+		return !reflect.DeepEqual(persistedSpec, object.Object["spec"])
+	default:
+		return true
+	}
 }
 
 func connectivityResourceReady(object *unstructured.Unstructured) (bool, string) {
