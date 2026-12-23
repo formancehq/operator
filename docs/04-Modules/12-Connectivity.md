@@ -22,9 +22,12 @@ spec:
   stack: formance-dev
 ```
 
-The Operator provisions the delegated resource bound to the stack ledger, and exposes the companion `connectivity-api` service through the stack gateway under `/api/connectivity`. The delegated resource receives:
+The Operator provisions the delegated resource bound to the stack ledger, and exposes the combined Core tenant API through the `connectivity-api` Service and the stack gateway under `/api/connectivity`. The delegated resource receives:
 - the in-cluster gateway address `gateway:8080` as its Ledger gRPC address. The gateway listener serves h2c, so no `ledgerTLS` is set. The gateway routes `ledger.BucketService` to the ledger and handles the ledger TLS itself.
 - an Ed25519 credential registered on the ledger. The gateway forwards it unchanged to the ledger, which verifies it.
+
+The tenant API uses the Core image and pull secrets. Use a Connectivity
+Operator that renders Admin, worker and HTTP roles in one Core Deployment.
 
 ## PostgreSQL storage (optional)
 
@@ -84,7 +87,12 @@ Reconciliation updates `Credentials.spec.scopes` in place and waits for its new 
 
 If Ledger reports authorization errors, check the Credentials' current observed generation, `spec.superuser=false`, the seven scopes, the registered key grants, and the deployed Core token behavior. A version or scope mismatch requires compatible Core/Operator versions. A rollback must restore matching Core token claims, Operator-desired grants and Ledger authorization semantics together; rolling back only the scope list can interrupt ingestion. Any rollback to a superuser-producing Operator widens privileges and requires deployment approval.
 
-The rollout proof intentionally matches the Connectivity operator's supported rendering contract: `spec.api.auth` contains exactly `issuer` and `checkScopes`; the `api` container receives literal `AUTH_ENABLED`, `AUTH_ISSUER`, and `AUTH_CHECK_SCOPES` values; and a ClusterIP Service selects and routes to that container. These assumptions match the minimum supported Connectivity operator (`v1.0.0-alpha.1`). A future operator version that changes this schema or rendering remains fail closed: the public route stays revoked with a `ConnectivityAPIPending` condition until this integration is updated.
+The Stack Operator checks the single-replica Core Deployment before opening
+the public route. The container runs `serve` with the Admin, worker and API
+roles. Its literal `AUTH_ENABLED`, `AUTH_ISSUER` and `AUTH_CHECK_SCOPES` values
+must match `spec.api.auth`. The ClusterIP `connectivity-api` Service must
+select that workload and target its HTTP port. The route stays revoked with
+`ConnectivityAPIPending` until the rollout and these checks pass.
 
 Connectivity currently accepts only the stack's primary auth issuer. Additional issuers configured through the `auth.issuers` Setting are not propagated to `connectivity-api`, so tokens issued exclusively by one of those additional issuers are rejected.
 

@@ -296,11 +296,6 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		setCondition(connectivity, metav1.ConditionFalse, "ImageResolveFailed", err.Error())
 		return err
 	}
-	apiImage, err := registries.GetFormanceImage(ctx, stack, "connectivity-api", version)
-	if err != nil {
-		setCondition(connectivity, metav1.ConditionFalse, "APIImageResolveFailed", err.Error())
-		return err
-	}
 
 	// Collector-aware OTEL configuration, embedded inline in spec.monitoring.
 	monitoringConfiguration, err := settings.GetOpenTelemetryConfiguration(ctx, stack.Name, "connectivity")
@@ -359,19 +354,13 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		if err := unstructured.SetNestedSlice(object.Object, pullSecretsToUnstructured(image.PullSecrets), "spec", "imagePullSecrets"); err != nil {
 			return err
 		}
-		// connectivity-api companion is always enabled; its image is resolved
-		// through the same registry translation so it is pullable on rewritten
-		// registries (the connectivity operator would otherwise default to
-		// ghcr.io/formancehq/connectivity-api:latest).
+		// The tenant API runs in Core. A previous Stack Operator may have
+		// persisted overrides for a separate API image.
 		if err := unstructured.SetNestedField(object.Object, true, "spec", "api", "enabled"); err != nil {
 			return err
 		}
-		if err := unstructured.SetNestedField(object.Object, apiImage.GetFullImageName(), "spec", "api", "image"); err != nil {
-			return err
-		}
-		if err := unstructured.SetNestedSlice(object.Object, pullSecretsToUnstructured(apiImage.PullSecrets), "spec", "api", "imagePullSecrets"); err != nil {
-			return err
-		}
+		unstructured.RemoveNestedField(object.Object, "spec", "api", "image")
+		unstructured.RemoveNestedField(object.Object, "spec", "api", "imagePullSecrets")
 		if _, err := applyConnectivityAPIAuth(object, apiAuth); err != nil {
 			return err
 		}
@@ -429,8 +418,8 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
 	}
 
-	// Expose the connectivity-api only after its Deployment has converged to the
-	// desired authentication configuration and no old replica can still serve.
+	// Expose the tenant API only after the combined Core Deployment has
+	// converged to the desired authentication configuration.
 	if err := gatewayhttpapis.Create(ctx, connectivity,
 		gatewayhttpapis.WithRules(gatewayhttpapis.RuleSecuredWithBackend("", connectivityAPIBackendRef())),
 	); err != nil {
@@ -980,15 +969,15 @@ func connectivityAPIAuthRolloutReady(
 	}
 
 	deployment := &appsv1.Deployment{}
-	deploymentKey := client.ObjectKey{Namespace: stackName, Name: connectivityDelegatedName + "-api"}
+	deploymentKey := client.ObjectKey{Namespace: stackName, Name: connectivityDelegatedName}
 	if err := ctx.GetAPIReader().Get(ctx, deploymentKey, deployment); err != nil {
 		if apierrors.IsNotFound(err) {
-			return false, "waiting for the connectivity API Deployment", nil
+			return false, "waiting for the combined Connectivity Deployment", nil
 		}
 		return false, "", err
 	}
 	if !deployment.DeletionTimestamp.IsZero() {
-		return false, "waiting for the connectivity API Deployment to be recreated", nil
+		return false, "waiting for the combined Connectivity Deployment to be recreated", nil
 	}
 	owner = metav1.GetControllerOf(deployment)
 	if !controllerRefMatches(owner, connectivityGVK, delegated) {
@@ -1016,10 +1005,10 @@ func connectivityAPIAuthRolloutReady(
 		return false, "waiting for the connectivity API Service to target the authenticated Deployment", nil
 	}
 	if !connectivityAPIContainerAuthMatches(deployment, apiAuth) {
-		return false, "waiting for the connectivity API Deployment to apply authentication", nil
+		return false, "waiting for the combined Connectivity Deployment to apply authentication", nil
 	}
-	if deployment.Spec.Replicas == nil || *deployment.Spec.Replicas <= 0 {
-		return false, "waiting for the connectivity API Deployment replicas", nil
+	if deployment.Spec.Replicas == nil || *deployment.Spec.Replicas != 1 {
+		return false, "waiting for one combined Connectivity replica", nil
 	}
 	desired := *deployment.Spec.Replicas
 	if deployment.Status.ObservedGeneration != deployment.Generation ||
@@ -1135,9 +1124,12 @@ func connectivityAPIContainerAuthMatches(
 }
 
 func connectivityAPIContainer(deployment *appsv1.Deployment) *corev1.Container {
-	for i := range deployment.Spec.Template.Spec.Containers {
-		if deployment.Spec.Template.Spec.Containers[i].Name == "api" {
-			return &deployment.Spec.Template.Spec.Containers[i]
+	containers := deployment.Spec.Template.Spec.Containers
+	for i := range containers {
+		core := &containers[i]
+		if core.Name == connectivityDelegatedName && len(core.Args) > 0 && core.Args[0] == "serve" &&
+			slices.Contains(core.Args, "--api") && slices.Contains(core.Args, "--admin") && slices.Contains(core.Args, "--worker") {
+			return core
 		}
 	}
 	return nil
