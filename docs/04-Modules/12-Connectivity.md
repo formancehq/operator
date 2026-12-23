@@ -31,29 +31,18 @@ Operator that renders Admin, worker and HTTP roles in one Core Deployment.
 
 ## Connectivity TLS
 
-The Stack Operator reconciles a namespaced cert-manager issuer, CA and Admin
-serving certificate for each Connectivity installation. cert-manager writes the
-serving key and certificate to the `connectivity-admin-tls` Secret in the stack
-namespace. The certificate covers `connectivity-admin.<stack>.svc.cluster.local`.
-Set the delegated Connectivity Operator's `adminTLSSecret` registration input
-to `connectivity-admin-tls` so Core mounts the serving Secret.
+The Stack Operator reconciles a cert-manager issuer, CA and Admin serving
+certificate for each Connectivity installation. The certificate covers
+`connectivity-admin.<stack>.svc.cluster.local`. Install the delegated
+Connectivity CRD and Operator that support `spec.tls.secretName`.
 
-Once the Admin serving certificate verifies against the stack CA, the Stack
-Operator publishes the public CA as `ca.crt` in a same-namespace, immutable
-`connectivity-ca-<digest>` Opaque Secret. This Secret and the delegated
-Connectivity resource have the same Stack Connectivity controller owner.
-The delegated `spec.tls.caSecretRef` references the CA for Admin RPCs and
-Core-to-connector TLS. Connector serving certificates can use the namespaced
-`connectivity-admin` Issuer with their own Service DNS names. The CA signing key
-stays in the issuer's TLS Secret. Earlier public CA Secret versions remain
-available until the Stack Connectivity owner is deleted.
-
-Install the delegated Connectivity CRD with `spec.tls.caSecretRef` and roll out
-an operator that consumes it before deploying this Stack Operator. The Stack
-Operator keeps the tenant route closed while the CRD or verified CA projection
-is unavailable. Before removing the global Admin trust bundle, verify an
-authenticated Admin request and a Core-to-connector TLS connection with the
-delegated reference. Ledger TLS and PostgreSQL binding are provisioned separately.
+After verifying issuance, the Stack Operator sets `spec.tls.secretName` to
+the namespace-local `connectivity-admin-tls` Secret. It contains `tls.crt`,
+`tls.key` and `ca.crt`. Core mounts the serving pair for Admin gRPC and uses
+the public CA for managed connector TLS. The Admin client uses the same CA.
+Connector certificates may use the namespaced `connectivity-admin` Issuer
+with their own Service DNS names. The CA signing key remains in the issuer
+Secret.
 
 ## PostgreSQL storage (optional)
 

@@ -331,19 +331,15 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", runtimePending).WithRequeueAfter(connectivityAPIRetryDelay)
 	}
 
-	caSecret, err := reconcileConnectivityAdminTLS(ctx, stack.Name, connectivity)
+	servingSecretSupported, caRefSupported, err := connectivityTLSFieldsSupported(ctx)
 	if err != nil {
 		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSReconcileFailed", err.Error())
 		return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
 	}
-
-	caRefSupported := false
-	if caSecret != "" {
-		caRefSupported, err = connectivityTLSCARefSupported(ctx)
-		if err != nil {
-			setCondition(connectivity, metav1.ConditionFalse, "AdminTLSReconcileFailed", err.Error())
-			return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
-		}
+	tlsSecret, err := reconcileConnectivityAdminTLS(ctx, stack.Name, connectivity, servingSecretSupported)
+	if err != nil {
+		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSReconcileFailed", err.Error())
+		return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
 	}
 
 	object := &unstructured.Unstructured{}
@@ -383,9 +379,14 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		if err := applyConnectivityRuntimeConfig(object, runtimeConfig); err != nil {
 			return err
 		}
-		if caRefSupported {
+		if tlsSecret != "" && servingSecretSupported {
+			if err := unstructured.SetNestedField(object.Object, tlsSecret, "spec", "tls", connectivityTLSServingSecretField); err != nil {
+				return err
+			}
+			unstructured.RemoveNestedField(object.Object, "spec", "tls", connectivityTLSCARefField)
+		} else if tlsSecret != "" && caRefSupported {
 			if err := unstructured.SetNestedMap(object.Object, map[string]any{
-				"name": caSecret,
+				"name": tlsSecret,
 				"key":  connectivityAdminCAKey,
 			}, "spec", "tls", connectivityTLSCARefField); err != nil {
 				return err
@@ -439,10 +440,10 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
 	}
 
-	if !caRefSupported {
+	if tlsSecret == "" || (!servingSecretSupported && !caRefSupported) {
 		message := "waiting for cert-manager to issue the Connectivity Admin TLS certificate and CA"
-		if caSecret != "" {
-			message = "waiting for the delegated Connectivity CRD to support spec.tls.caSecretRef"
+		if tlsSecret != "" {
+			message = "waiting for the delegated Connectivity CRD to support spec.tls.secretName"
 		}
 		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSPending", message)
 		pending := NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)

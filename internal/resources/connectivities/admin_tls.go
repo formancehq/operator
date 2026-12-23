@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,11 +24,12 @@ import (
 )
 
 const (
-	connectivityAdminTLSSecret = "connectivity-admin-tls"
-	connectivityAdminCA        = "connectivity-admin-ca"
-	connectivityAdminCAKey     = "ca.crt"
-	connectivityTLSCARefField  = "caSecretRef"
-	connectivityCASecretPrefix = "connectivity-ca-"
+	connectivityAdminTLSSecret        = "connectivity-admin-tls"
+	connectivityAdminCA               = "connectivity-admin-ca"
+	connectivityAdminCAKey            = "ca.crt"
+	connectivityTLSCARefField         = "caSecretRef"
+	connectivityTLSServingSecretField = "secretName"
+	connectivityCASecretPrefix        = "connectivity-ca-"
 )
 
 var (
@@ -35,7 +37,7 @@ var (
 	connectivityAdminCertificateGVK = connectivityAdminIssuerGVK.GroupVersion().WithKind("Certificate")
 )
 
-func reconcileConnectivityAdminTLS(ctx core.Context, namespace string, owner *v1beta1.Connectivity) (string, error) {
+func reconcileConnectivityAdminTLS(ctx core.Context, namespace string, owner *v1beta1.Connectivity, useServingSecret bool) (string, error) {
 	const bootstrap = "connectivity-admin-selfsigned"
 	const issuer = "connectivity-admin"
 	dnsName := connectivityDelegatedName + "-admin." + namespace + ".svc.cluster.local"
@@ -126,6 +128,23 @@ func reconcileConnectivityAdminTLS(ctx core.Context, namespace string, owner *v1
 	publicCA := verifiedConnectivityAdminCA(caSecret.Data[corev1.TLSCertKey], servingSecret.Data[corev1.TLSCertKey], dnsName)
 	if len(publicCA) == 0 {
 		return "", nil
+	}
+
+	if useServingSecret {
+		if !bytes.Equal(publicCA, verifiedConnectivityAdminCA(servingSecret.Data[connectivityAdminCAKey], servingSecret.Data[corev1.TLSCertKey], dnsName)) {
+			return "", nil
+		}
+		before := servingSecret.DeepCopy()
+		// Retain cert-manager's controller reference when it owns the issued Secret.
+		if err := controllerutil.SetOwnerReference(owner, servingSecret, ctx.GetScheme()); err != nil {
+			return "", err
+		}
+		if !apiequality.Semantic.DeepEqual(before.OwnerReferences, servingSecret.OwnerReferences) {
+			if err := ctx.GetClient().Patch(ctx, servingSecret, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+				return "", err
+			}
+		}
+		return servingSecret.Name, nil
 	}
 
 	return reconcileConnectivityCASecret(ctx, namespace, owner, publicCA)
@@ -238,22 +257,23 @@ func verifiedConnectivityAdminCA(caPEM, servingPEM []byte, dnsName string) []byt
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw})
 }
 
-func connectivityTLSCARefSupported(ctx core.Context) (bool, error) {
+func connectivityTLSFieldsSupported(ctx core.Context) (servingSecret, caRef bool, err error) {
 	crd := &apiextensionsv1.CustomResourceDefinition{}
-	err := ctx.GetAPIReader().Get(ctx, client.ObjectKey{Name: "connectivities." + connectivityGVK.Group}, crd)
+	err = ctx.GetAPIReader().Get(ctx, client.ObjectKey{Name: "connectivities." + connectivityGVK.Group}, crd)
 	if apierrors.IsNotFound(err) {
-		return false, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("read delegated Connectivity CRD: %w", err)
+		return false, false, fmt.Errorf("read delegated Connectivity CRD: %w", err)
 	}
 	for _, version := range crd.Spec.Versions {
 		if version.Name == connectivityGVK.Version && version.Served && version.Schema != nil && version.Schema.OpenAPIV3Schema != nil {
 			spec := version.Schema.OpenAPIV3Schema.Properties["spec"]
 			tls := spec.Properties["tls"]
 			ref := tls.Properties[connectivityTLSCARefField]
-			return ref.Properties["name"].Type == "string" && ref.Properties["key"].Type == "string", nil
+			return tls.Properties[connectivityTLSServingSecretField].Type == "string",
+				ref.Properties["name"].Type == "string" && ref.Properties["key"].Type == "string", nil
 		}
 	}
-	return false, nil
+	return false, false, nil
 }
