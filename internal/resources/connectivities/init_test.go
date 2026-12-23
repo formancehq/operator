@@ -1229,8 +1229,8 @@ func newDelegatedConnectivity(stackName string) *unstructured.Unstructured {
 
 func connectivityAPITestLabels() map[string]string {
 	return map[string]string{
-		"app.kubernetes.io/name":           "connectivity-api",
-		"app.kubernetes.io/instance":       "connectivity-api",
+		"app.kubernetes.io/name":           connectivityDelegatedName,
+		"app.kubernetes.io/instance":       connectivityDelegatedName,
 		"connectivity.formance.com/parent": connectivityDelegatedName,
 	}
 }
@@ -1238,7 +1238,7 @@ func connectivityAPITestLabels() map[string]string {
 func makeConnectivityAPIDeploymentRoutable(deployment *appsv1.Deployment) {
 	deployment.Spec.Template.Labels = connectivityAPITestLabels()
 	for i := range deployment.Spec.Template.Spec.Containers {
-		if deployment.Spec.Template.Spec.Containers[i].Name == "api" {
+		if deployment.Spec.Template.Spec.Containers[i].Name == connectivityDelegatedName {
 			deployment.Spec.Template.Spec.Containers[i].Ports = []corev1.ContainerPort{{
 				Name:          "http",
 				ContainerPort: connectivityAPIPort,
@@ -1788,7 +1788,7 @@ func TestConnectivityReconcileKeepsDelegatedWhenLedgerV3NotReady(t *testing.T) {
 	apiDeployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:  stack.Name,
-			Name:       "connectivity-api",
+			Name:       connectivityDelegatedName,
 			Generation: 1,
 			OwnerReferences: []metav1.OwnerReference{
 				*metav1.NewControllerRef(delegated, connectivityGVK),
@@ -1797,7 +1797,8 @@ func TestConnectivityReconcileKeepsDelegatedWhenLedgerV3NotReady(t *testing.T) {
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
 			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
-				Name: "api",
+				Name: connectivityDelegatedName,
+				Args: []string{"serve", "--admin", "--worker", "--api"},
 				Env:  []corev1.EnvVar{{Name: "AUTH_ENABLED", Value: "false"}},
 			}}}},
 		},
@@ -2050,7 +2051,7 @@ func TestConnectivityReconcileRevokesGatewayWhenAuthRolloutCannotBeProvenBehindL
 				objects = append(objects, &appsv1.Deployment{
 					ObjectMeta: metav1.ObjectMeta{
 						Namespace:  stack.Name,
-						Name:       "connectivity-api",
+						Name:       connectivityDelegatedName,
 						Generation: 1,
 						OwnerReferences: []metav1.OwnerReference{
 							*metav1.NewControllerRef(delegated, connectivityGVK),
@@ -2059,7 +2060,8 @@ func TestConnectivityReconcileRevokesGatewayWhenAuthRolloutCannotBeProvenBehindL
 					Spec: appsv1.DeploymentSpec{
 						Replicas: &replicas,
 						Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
-							Name: "api",
+							Name: connectivityDelegatedName,
+							Args: []string{"serve", "--admin", "--worker", "--api"},
 							Env:  []corev1.EnvVar{{Name: "AUTH_ENABLED", Value: "false"}},
 						}}}},
 					},
@@ -2110,7 +2112,7 @@ func TestConnectivityAPIAuthRolloutRejectsForeignOwnedDelegatedConnectivity(t *t
 	deployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:  "stack0",
-			Name:       "connectivity-api",
+			Name:       connectivityDelegatedName,
 			Generation: 1,
 			OwnerReferences: []metav1.OwnerReference{
 				*metav1.NewControllerRef(delegated, connectivityGVK),
@@ -2119,7 +2121,8 @@ func TestConnectivityAPIAuthRolloutRejectsForeignOwnedDelegatedConnectivity(t *t
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
 			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
-				Name: "api",
+				Name: connectivityDelegatedName,
+				Args: []string{"serve", "--admin", "--worker", "--api"},
 				Env: []corev1.EnvVar{
 					{Name: "AUTH_ENABLED", Value: "true"},
 					{Name: "AUTH_ISSUER", Value: "https://stack0.example.com/api/auth"},
@@ -2164,11 +2167,11 @@ func TestConnectivityAPIAuthRolloutRejectsForeignOwnedService(t *testing.T) {
 	_ = unstructured.SetNestedField(delegated.Object, false, "spec", "api", "auth", "checkScopes")
 
 	replicas := int32(1)
-	podLabels := map[string]string{"app.kubernetes.io/name": "connectivity-api"}
+	podLabels := map[string]string{"app.kubernetes.io/name": connectivityDelegatedName}
 	deployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:  "stack0",
-			Name:       "connectivity-api",
+			Name:       connectivityDelegatedName,
 			Generation: 1,
 			OwnerReferences: []metav1.OwnerReference{
 				*metav1.NewControllerRef(delegated, connectivityGVK),
@@ -2179,7 +2182,8 @@ func TestConnectivityAPIAuthRolloutRejectsForeignOwnedService(t *testing.T) {
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: podLabels},
 				Spec: corev1.PodSpec{Containers: []corev1.Container{{
-					Name: "api",
+					Name: connectivityDelegatedName,
+					Args: []string{"serve", "--admin", "--worker", "--api"},
 					Env: []corev1.EnvVar{
 						{Name: "AUTH_ENABLED", Value: "true"},
 						{Name: "AUTH_ISSUER", Value: "https://stack0.example.com/api/auth"},
@@ -2222,10 +2226,40 @@ func TestConnectivityAPIAuthRolloutRejectsForeignOwnedService(t *testing.T) {
 	}
 }
 
+func TestConnectivityAPIRequiresCombinedCoreRoles(t *testing.T) {
+	deployment := &appsv1.Deployment{}
+	deployment.Spec.Template.Spec.Containers = []corev1.Container{{
+		Name: connectivityDelegatedName,
+		Args: []string{"serve", "--admin", "--worker", "--api"},
+		Env:  []corev1.EnvVar{{Name: "AUTH_ENABLED", Value: "false"}},
+	}, {Name: "sidecar"}}
+	if !connectivityAPIContainerAuthMatches(deployment, nil) {
+		t.Fatal("combined Core with the expected auth configuration was rejected")
+	}
+
+	for _, test := range []struct {
+		name          string
+		containerName string
+		args          []string
+	}{
+		{name: "retired split API", containerName: "api", args: []string{"api", "serve"}},
+		{name: "Core without HTTP", containerName: connectivityDelegatedName, args: []string{"serve", "--admin", "--worker"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			proposed := deployment.DeepCopy()
+			proposed.Spec.Template.Spec.Containers[0].Name = test.containerName
+			proposed.Spec.Template.Spec.Containers[0].Args = test.args
+			if connectivityAPIContainerAuthMatches(proposed, nil) {
+				t.Fatal("an API auth declaration without the combined Core roles was accepted")
+			}
+		})
+	}
+}
+
 func TestConnectivityAPIServiceRoutesOnlyToExpectedDeployment(t *testing.T) {
 	delegated := newDelegatedConnectivity("stack0")
 	deployment := &appsv1.Deployment{Spec: appsv1.DeploymentSpec{
-		Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "api"}}}},
+		Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: connectivityDelegatedName, Args: []string{"serve", "--admin", "--worker", "--api"}}}}},
 	}}
 	makeConnectivityAPIDeploymentRoutable(deployment)
 	service := newConnectivityAPIService(delegated)
@@ -3442,6 +3476,12 @@ func TestConnectivityReconcileKeepsGatewayClosedUntilAPIAuthRollout(t *testing.T
 	}
 	delegated.SetUID(types.UID("delegated-connectivity-uid"))
 	_ = unstructured.SetNestedField(delegated.Object, "Ready", "status", "phase")
+	if err := unstructured.SetNestedField(delegated.Object, "old-api-image", "spec", "api", "image"); err != nil {
+		t.Fatal(err)
+	}
+	if err := unstructured.SetNestedSlice(delegated.Object, []any{map[string]any{"name": "old-api-pull-secret"}}, "spec", "api", "imagePullSecrets"); err != nil {
+		t.Fatal(err)
+	}
 	if err := ctx.GetClient().Update(ctx, delegated); err != nil {
 		t.Fatalf("mark delegated Connectivity ready: %v", err)
 	}
@@ -3451,7 +3491,7 @@ func TestConnectivityReconcileKeepsGatewayClosedUntilAPIAuthRollout(t *testing.T
 	apiDeployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:  stack.Name,
-			Name:       "connectivity-api",
+			Name:       connectivityDelegatedName,
 			UID:        types.UID("connectivity-api-deployment-uid"),
 			Generation: 1,
 			OwnerReferences: []metav1.OwnerReference{{
@@ -3465,7 +3505,8 @@ func TestConnectivityReconcileKeepsGatewayClosedUntilAPIAuthRollout(t *testing.T
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
 			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
-				Name: "api",
+				Name: connectivityDelegatedName,
+				Args: []string{"serve", "--admin", "--worker", "--api"},
 				Env:  []corev1.EnvVar{{Name: "AUTH_ENABLED", Value: "false"}},
 			}}}},
 		},
@@ -3484,8 +3525,20 @@ func TestConnectivityReconcileKeepsGatewayClosedUntilAPIAuthRollout(t *testing.T
 	if err := ctx.GetClient().Create(ctx, newConnectivityAPIService(delegated)); err != nil {
 		t.Fatalf("create connectivity API Service: %v", err)
 	}
+	if err := Reconcile(ctx, stack, connectivity, "v1.0.0"); !core.IsApplicationError(err) {
+		t.Fatalf("Reconcile() returned %v, want pending after removing the split API image overrides", err)
+	}
 	if err := Reconcile(ctx, stack, connectivity, "v1.0.0"); err != nil {
 		t.Fatalf("Reconcile() with a converged unauthenticated API returned %v", err)
+	}
+
+	if err := ctx.GetClient().Get(ctx, client.ObjectKeyFromObject(delegated), delegated); err != nil {
+		t.Fatalf("get updated delegated Connectivity: %v", err)
+	}
+	for _, field := range []string{"image", "imagePullSecrets"} {
+		if _, found, err := unstructured.NestedFieldNoCopy(delegated.Object, "spec", "api", field); found || err != nil {
+			t.Fatalf("obsolete spec.api.%s survives reconciliation (found=%v, err=%v)", field, found, err)
+		}
 	}
 
 	httpAPI := &v1beta1.GatewayHTTPAPI{}
