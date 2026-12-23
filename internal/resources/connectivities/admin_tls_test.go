@@ -21,11 +21,56 @@ import (
 	"github.com/formancehq/operator/v3/api/formance.com/v1beta1"
 )
 
+func TestConnectivityAdminTLSReusesTheIssuedServingSecret(t *testing.T) {
+	ctx := newReconcileTestContext(t)
+	owner := &v1beta1.Connectivity{ObjectMeta: metav1.ObjectMeta{Name: "stack0", UID: "connectivity-uid"}}
+
+	if secret, err := reconcileConnectivityAdminTLS(ctx, "stack0", owner, true); err != nil || secret != "" {
+		t.Fatalf("initial reconcile = %q, %v; want pending", secret, err)
+	}
+	cert := &unstructured.Unstructured{}
+	cert.SetGroupVersionKind(connectivityAdminCertificateGVK)
+	key := client.ObjectKey{Namespace: "stack0", Name: connectivityAdminTLSSecret}
+	if err := ctx.GetClient().Get(ctx, key, cert); err != nil {
+		t.Fatal(err)
+	}
+	markConnectivityAdminCertificateReady(t, ctx, cert)
+	ca, serving := newConnectivityAdminTLSSecrets(t, "stack0")
+	serving.Data[connectivityAdminCAKey] = ca.Data[corev1.TLSCertKey]
+	serving.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: connectivityAdminCertificateGVK.GroupVersion().String(),
+		Kind:       connectivityAdminCertificateGVK.Kind, Name: cert.GetName(),
+		UID: "certificate-uid", Controller: new(true),
+	}}
+	for _, secret := range []*corev1.Secret{ca, serving} {
+		if err := ctx.GetClient().Create(ctx, secret); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secret, err := reconcileConnectivityAdminTLS(ctx, "stack0", owner, true)
+	if err != nil || secret != key.Name {
+		t.Fatalf("reconcile = %q, %v; want the issued Secret %q", secret, err, key.Name)
+	}
+	if err := ctx.GetClient().Get(ctx, key, serving); err != nil {
+		t.Fatal(err)
+	}
+	if controller := metav1.GetControllerOf(serving); controller == nil || controller.UID != "certificate-uid" {
+		t.Fatalf("cert-manager's controller reference was changed: %#v", controller)
+	}
+	if len(serving.OwnerReferences) != 2 || serving.OwnerReferences[1].UID != owner.UID {
+		t.Fatalf("serving Secret lacks the Stack Connectivity owner: %#v", serving.OwnerReferences)
+	}
+	publicCopy := client.ObjectKey{Namespace: "stack0", Name: connectivityCASecretName(serving.Data[connectivityAdminCAKey])}
+	if err := ctx.GetClient().Get(ctx, publicCopy, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("single-Secret mode must not create a public copy: %v", err)
+	}
+}
+
 func TestConnectivityAdminTLSReconcilesAndWaitsForServingSecret(t *testing.T) {
 	ctx := newReconcileTestContext(t)
 	owner := &v1beta1.Connectivity{ObjectMeta: metav1.ObjectMeta{Name: "stack0", UID: "connectivity-uid"}}
 
-	projection, err := reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	projection, err := reconcileConnectivityAdminTLS(ctx, "stack0", owner, false)
 	if err != nil || projection != "" {
 		t.Fatalf("initial reconcile = %v, %v; want pending", projection, err)
 	}
@@ -50,7 +95,7 @@ func TestConnectivityAdminTLSReconcilesAndWaitsForServingSecret(t *testing.T) {
 	}
 	markConnectivityAdminCertificateReady(t, ctx, cert)
 	certResourceVersion := cert.GetResourceVersion()
-	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner, false)
 	if err != nil || projection != "" {
 		t.Fatalf("reconcile without Secret = %v, %v; want pending", projection, err)
 	}
@@ -58,7 +103,7 @@ func TestConnectivityAdminTLSReconcilesAndWaitsForServingSecret(t *testing.T) {
 	if err := ctx.GetClient().Create(ctx, servingSecret); err != nil {
 		t.Fatal(err)
 	}
-	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner, false)
 	if err != nil || projection != "" {
 		t.Fatalf("reconcile without issuer Secret = %v, %v; want pending", projection, err)
 	}
@@ -69,7 +114,7 @@ func TestConnectivityAdminTLSReconcilesAndWaitsForServingSecret(t *testing.T) {
 	if err := ctx.GetClient().Create(ctx, caSecret); err != nil {
 		t.Fatal(err)
 	}
-	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner, false)
 	if err != nil || projection != key.Name {
 		t.Fatalf("reconcile with issued Secret = %q, %v; want %q", projection, err, key.Name)
 	}
@@ -90,7 +135,7 @@ func TestConnectivityAdminTLSReconcilesAndWaitsForServingSecret(t *testing.T) {
 	oldCA := caSecret.DeepCopy()
 	firstRV := caProjection.ResourceVersion
 
-	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner, false)
 	if err != nil || projection != key.Name {
 		t.Fatalf("reconcile without a CA change = %q, %v; want %q", projection, err, key.Name)
 	}
@@ -107,7 +152,7 @@ func TestConnectivityAdminTLSReconcilesAndWaitsForServingSecret(t *testing.T) {
 		t.Fatal(err)
 	}
 	newKey := client.ObjectKey{Namespace: "stack0", Name: connectivityCASecretName(caSecret.Data[corev1.TLSCertKey])}
-	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner, false)
 	if err != nil || projection != "" {
 		t.Fatalf("reconcile with leaf from previous CA = %q, %v; want pending", projection, err)
 	}
@@ -118,7 +163,7 @@ func TestConnectivityAdminTLSReconcilesAndWaitsForServingSecret(t *testing.T) {
 	if err := ctx.GetClient().Update(ctx, servingSecret); err != nil {
 		t.Fatal(err)
 	}
-	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner, false)
 	if err != nil || projection != newKey.Name || projection == key.Name {
 		t.Fatalf("reconcile after leaf reissuance = %q, %v; want new projection %q", projection, err, newKey.Name)
 	}
@@ -136,7 +181,7 @@ func TestConnectivityAdminTLSReconcilesAndWaitsForServingSecret(t *testing.T) {
 	if err := ctx.GetClient().Update(ctx, currentProjection); err != nil {
 		t.Fatal(err)
 	}
-	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner, false)
 	if err == nil || projection != "" {
 		t.Fatalf("reconcile with unowned CA Secret = %q, %v; want rejection", projection, err)
 	}
