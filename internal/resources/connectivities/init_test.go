@@ -28,6 +28,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -247,6 +248,9 @@ func (m connectivityWatchTestManager) GetPlatform() core.Platform  { return core
 func newCredsTestContext(t *testing.T, objs ...client.Object) credsTestContext {
 	t.Helper()
 	s := runtime.NewScheme()
+	if err := networkingv1.AddToScheme(s); err != nil {
+		t.Fatalf("add networking v1 to scheme: %v", err)
+	}
 	if err := v1beta1.AddToScheme(s); err != nil {
 		t.Fatalf("add v1beta1 to scheme: %v", err)
 	}
@@ -1160,6 +1164,9 @@ func newReconcileTestContext(t *testing.T, objs ...client.Object) credsTestConte
 	}
 	if err := corev1.AddToScheme(s); err != nil {
 		t.Fatalf("add core v1 to scheme: %v", err)
+	}
+	if err := networkingv1.AddToScheme(s); err != nil {
+		t.Fatalf("add networking v1 to scheme: %v", err)
 	}
 	if err := appsv1.AddToScheme(s); err != nil {
 		t.Fatalf("add apps v1 to scheme: %v", err)

@@ -141,3 +141,5 @@ spec:
   stacks:
     - "*"
 ```
+
+The Stack Operator owns an ingress policy allowing only same-namespace Gateway Pods to reach the Connectivity Core `http` port. Roll out this policy before the Connectivity Operator moves to Admin-only managed ingress.

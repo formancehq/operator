@@ -31,6 +31,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -318,6 +319,11 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		message := "connectivity requires a Gateway on the stack to reach the ledger"
 		setCondition(connectivity, metav1.ConditionFalse, "GatewayNotFound", message)
 		return NewPendingError().WithMessage("%s", message)
+	}
+
+	if err := reconcileConnectivityGatewayPolicy(ctx, stack.Name, connectivity); err != nil {
+		setCondition(connectivity, metav1.ConditionFalse, "GatewayNetworkPolicyFailed", err.Error())
+		return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
 	}
 
 	// Project PostgreSQL storage and its optional IAM role to Core.
@@ -1404,6 +1410,7 @@ func connectivityReconcilerOptions() []ReconcilerOption[*v1beta1.Connectivity] {
 	return []ReconcilerOption[*v1beta1.Connectivity]{
 		WithFinalizer[*v1beta1.Connectivity]("delete-ledger-credentials", deleteLedgerCredentials),
 		WithOwn[*v1beta1.Connectivity](&v1beta1.GatewayHTTPAPI{}),
+		WithOwn[*v1beta1.Connectivity](&networkingv1.NetworkPolicy{}),
 		WithOwn[*v1beta1.Connectivity](&v1beta1.Database{}),
 		WithOwn[*v1beta1.Connectivity](&v1beta1.ResourceReference{}),
 		withConnectivityClusterWatch(),
