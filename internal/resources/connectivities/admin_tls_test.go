@@ -42,7 +42,14 @@ func TestConnectivityAdminTLSReconcilesAndWaitsForServingSecret(t *testing.T) {
 	if err != nil || len(dns) != 1 || dns[0] != "connectivity-admin.stack0.svc.cluster.local" {
 		t.Fatalf("unexpected serving names: %v, %v", dns, err)
 	}
+	if err := unstructured.SetNestedField(cert.Object, "PKCS1", "spec", "privateKey", "encoding"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.GetClient().Update(ctx, cert); err != nil {
+		t.Fatal(err)
+	}
 	markConnectivityAdminCertificateReady(t, ctx, cert)
+	certResourceVersion := cert.GetResourceVersion()
 	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
 	if err != nil || projection != "" {
 		t.Fatalf("reconcile without Secret = %v, %v; want pending", projection, err)
@@ -65,6 +72,12 @@ func TestConnectivityAdminTLSReconcilesAndWaitsForServingSecret(t *testing.T) {
 	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
 	if err != nil || projection != key.Name {
 		t.Fatalf("reconcile with issued Secret = %q, %v; want %q", projection, err, key.Name)
+	}
+	if err := ctx.GetClient().Get(ctx, servingCertificateKey, cert); err != nil {
+		t.Fatal(err)
+	}
+	if cert.GetResourceVersion() != certResourceVersion {
+		t.Fatalf("reconciling cert-manager defaults rewrote the serving Certificate: %v", cert.GetResourceVersion())
 	}
 	caProjection := &corev1.Secret{}
 	if err := ctx.GetClient().Get(ctx, key, caProjection); err != nil {

@@ -79,7 +79,16 @@ func reconcileConnectivityAdminTLS(ctx core.Context, namespace string, owner *v1
 			if err := setConnectivityAdminTLSOwner(ctx, owner, object); err != nil {
 				return err
 			}
-			return unstructured.SetNestedMap(object.Object, resource.spec, "spec")
+			spec, _, err := unstructured.NestedMap(object.Object, "spec")
+			if err != nil {
+				return err
+			}
+			if spec == nil {
+				spec = make(map[string]any)
+			}
+			// Keep cert-manager defaults so the serving Certificate can converge.
+			applyConnectivityTLSFields(spec, resource.spec)
+			return unstructured.SetNestedMap(object.Object, spec, "spec")
 		})
 		if meta.IsNoMatchError(err) {
 			return "", nil
@@ -120,6 +129,18 @@ func reconcileConnectivityAdminTLS(ctx core.Context, namespace string, owner *v1
 	}
 
 	return reconcileConnectivityCASecret(ctx, namespace, owner, publicCA)
+}
+
+func applyConnectivityTLSFields(current, desired map[string]any) {
+	for name, value := range desired {
+		oldMap, hasOldMap := current[name].(map[string]any)
+		newMap, hasNewMap := value.(map[string]any)
+		if hasOldMap && hasNewMap {
+			applyConnectivityTLSFields(oldMap, newMap)
+			continue
+		}
+		current[name] = value
+	}
 }
 
 func reconcileConnectivityCASecret(ctx core.Context, namespace string, owner *v1beta1.Connectivity, publicCA []byte) (string, error) {
