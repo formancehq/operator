@@ -320,8 +320,7 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", message)
 	}
 
-	// Core account annotations also apply to stacks without PostgreSQL.
-	// Core migrates its own schema when a Database is configured.
+	// Project PostgreSQL storage and its optional IAM role to Core.
 	runtimeConfig, runtimePending, err := resolveConnectivityRuntimeConfig(ctx, stack, connectivity)
 	if err != nil {
 		setCondition(connectivity, metav1.ConditionFalse, "StorageResolveFailed", err.Error())

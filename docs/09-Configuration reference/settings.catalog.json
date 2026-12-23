@@ -615,14 +615,7 @@
         }
       ],
       "sources": [
-        "internal/resources/connectivities/storage.go:307"
-      ]
-    },
-    {
-      "key": "modules.connectivity.service-account-annotations",
-      "valueType": "map[string]string",
-      "sources": [
-        "internal/resources/connectivities/storage.go:59"
+        "internal/resources/connectivities/storage.go:311"
       ]
     },
     {
@@ -756,7 +749,7 @@
       "key": "postgres.connectivity.uri",
       "valueType": "uri",
       "sources": [
-        "internal/resources/connectivities/storage.go:64"
+        "internal/resources/connectivities/storage.go:61"
       ]
     },
     {

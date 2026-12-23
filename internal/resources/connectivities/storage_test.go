@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -218,110 +219,47 @@ func TestConnectivityStorageKeepsDecodedInlineCredentials(t *testing.T) {
 	}
 }
 
-func TestConnectivityStorageCatalogueAccountPreservesPasswordAuthentication(t *testing.T) {
-	uri := "postgresql://db.example:5432?secret=postgres-credentials"
-	_, _, delegated, err := reconcileDelegated(t, connectivityCRD(true),
-		settings.New("pg", "postgres.connectivity.uri", uri, "stack0"),
-		settings.New("sa", "modules.connectivity.service-account-annotations", "formance.com/example=enabled", "stack0"),
-		readyConnectivityDatabase(t, uri),
-	)
+func TestConnectivityStorageReusesProvisionedIAMRole(t *testing.T) {
+	const uri = "postgresql://iam_user@db.example:5432"
+	const role = "arn:aws:iam::123456789012:role/connectivity"
+	account := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "stack0", Name: "aws-role",
+		Annotations: map[string]string{coreIAMRoleAnnotation: role, "formance.com/other": "ignored"},
+	}}
+	pg := settings.New("pg", "postgres.connectivity.uri", uri, "stack0")
+	aws := settings.New("aws", "aws.service-account", account.Name, "stack0")
+	database := readyConnectivityDatabase(t, uri)
+	ctx, _, delegated, err := reconcileDelegated(t, connectivityCRD(true), pg, aws, database, account)
 	if delegated == nil {
 		t.Fatalf("delegated Connectivity was not written: %v", err)
 	}
-	if got, _, _ := unstructured.NestedStringMap(delegated.Object, "spec", "serviceAccount", "annotations"); got["formance.com/example"] != "enabled" {
-		t.Fatalf("spec.serviceAccount.annotations = %v", got)
+	iam, _, err := unstructured.NestedBool(delegated.Object, "spec", "storage", "postgresql", "aws", "iam")
+	if err != nil || !iam {
+		t.Fatalf("Database IAM mode = %v, %v; want true", iam, err)
 	}
-	if _, found, _ := unstructured.NestedFieldNoCopy(delegated.Object, "spec", "storage", "postgresql", "aws"); found {
-		t.Fatal("catalogue access must preserve password authentication")
+	got, _, err := unstructured.NestedMap(delegated.Object, "spec", "serviceAccount")
+	want := map[string]any{"annotations": map[string]any{coreIAMRoleAnnotation: role}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("managed ServiceAccount = %v, %v; want %v", got, err, want)
 	}
-	if got, _, _ := unstructured.NestedString(delegated.Object, "spec", "storage", "postgresql", "auth", "passwordSecretKeyRef", "name"); got != "postgres-credentials" {
-		t.Fatalf("password Secret = %q, want postgres-credentials", got)
-	}
-}
-
-func TestConnectivityCoreServiceAccountAnnotations(t *testing.T) {
-	const annotationSetting = "modules.connectivity.service-account-annotations"
-	const roleAnnotation = "eks.amazonaws.com/role-arn"
-	const role = "arn:aws:iam::123456789012:role/connectivity"
-	annotations := settings.New("annotations", annotationSetting, roleAnnotation+"="+role+",formance.com/example=enabled", "stack0")
-
-	t.Run("without PostgreSQL", func(t *testing.T) {
-		ctx, _, delegated, err := reconcileDelegated(t, connectivityCRD(false), annotations.DeepCopy())
-		if delegated == nil {
-			t.Fatalf("delegated Connectivity was not written: %v", err)
-		}
-		got, _, err := unstructured.NestedStringMap(delegated.Object, "spec", "serviceAccount", "annotations")
-		want := map[string]string{roleAnnotation: role, "formance.com/example": "enabled"}
-		if err != nil || !reflect.DeepEqual(got, want) {
-			t.Fatalf("managed ServiceAccount annotations = %v, %v; want %v", got, err, want)
-		}
-		if connectivityDatabaseExists(t, ctx) {
-			t.Fatal("account configuration created a Database without PostgreSQL")
-		}
-	})
-
-	t.Run("preserves Database IAM and uses the managed Core account", func(t *testing.T) {
-		uri := "postgresql://iam_user@db.example:5432"
-		ctx, _, delegated, err := reconcileDelegated(t, connectivityCRD(true), annotations.DeepCopy(),
-			settings.New("pg", "postgres.connectivity.uri", uri, "stack0"),
-			settings.New("aws", "aws.service-account", "aws-role", "stack0"),
-			readyConnectivityDatabase(t, uri),
-		)
-		if delegated == nil {
-			t.Fatalf("delegated Connectivity was not written: %v", err)
-		}
-		iam, _, err := unstructured.NestedBool(delegated.Object, "spec", "storage", "postgresql", "aws", "iam")
-		if err != nil || !iam {
-			t.Fatalf("Database IAM mode = %v, %v; want true", iam, err)
-		}
-		got, _, err := unstructured.NestedStringMap(delegated.Object, "spec", "serviceAccount", "annotations")
-		if err != nil || got[roleAnnotation] != role {
-			t.Fatalf("managed ServiceAccount annotations = %v, %v", got, err)
-		}
-		if _, found, err := unstructured.NestedString(delegated.Object, "spec", "serviceAccount", "name"); err != nil || found {
-			t.Fatalf("managed Core must omit account name (found=%v, error=%v)", found, err)
-		}
-		if err := ctx.GetClient().Get(ctx, client.ObjectKey{Name: "stack0-" + connectivityServiceAccountReference}, &v1beta1.ResourceReference{}); !apierrors.IsNotFound(err) {
-			t.Fatalf("managed Core account must not request the AWS account copy: %v", err)
-		}
-	})
-
-}
-
-func TestConnectivityCoreServiceAccountWaitsForAnnotationsSupport(t *testing.T) {
-	crd := connectivityCRD(false)
-	spec := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
-	delete(spec.Properties["serviceAccount"].Properties, "annotations")
-
-	_, connectivity, delegated, err := reconcileDelegated(t, crd,
-		settings.New("sa", "modules.connectivity.service-account-annotations", "formance.com/example=enabled", "stack0"),
-	)
-	if delegated != nil || !core.IsApplicationError(err) {
-		t.Fatalf("Reconcile() = %v; want pending without writing the delegate", err)
-	}
-	condition := connectivity.GetConditions().Get(connectivityReadyCondition)
-	if condition == nil || !strings.Contains(condition.Message, "upgrade the delegated Connectivity CRD to support spec.serviceAccount.annotations") {
-		t.Fatalf("ready condition = %#v, want the missing nested field", condition)
+	if err := ctx.GetClient().Get(ctx, client.ObjectKey{Name: "stack0-" + connectivityServiceAccountReference}, &v1beta1.ResourceReference{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("Core must reuse the provisioner's account as its annotation source: %v", err)
 	}
 }
 
 func TestConnectivityStorageWaitsForIAMRoleAnnotation(t *testing.T) {
-	uri := "postgresql://iam_user@db.example:5432"
-	ctx, connectivity, storage, err := reconcileStorage(t, connectivityCRD(true),
+	const uri = "postgresql://iam_user@db.example:5432"
+	_, connectivity, storage, err := reconcileStorage(t, connectivityCRD(true),
 		settings.New("pg", "postgres.connectivity.uri", uri, "stack0"),
 		settings.New("aws", "aws.service-account", "aws-role", "stack0"),
+		readyConnectivityDatabase(t, uri),
+		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: "stack0", Name: "aws-role"}},
 	)
-	if !core.IsApplicationError(err) {
-		t.Fatalf("Reconcile() returned %v, want pending until the IAM role is configured", err)
+	if !core.IsApplicationError(err) || storage != nil {
+		t.Fatalf("Reconcile() = %v, storage = %#v; want pending until the role is available", err, storage)
 	}
-	if storage != nil {
-		t.Fatalf("spec.storage = %#v, want unset before the IAM role is configured", storage)
-	}
-	if connectivityDatabaseExists(t, ctx) {
-		t.Fatal("the Database must wait for the IAM role configuration")
-	}
-	if condition := connectivity.GetConditions().Get(connectivityReadyCondition); condition == nil || condition.Reason != "StoragePending" {
-		t.Fatalf("ready condition = %#v, want StoragePending", condition)
+	if condition := connectivity.GetConditions().Get(connectivityReadyCondition); condition == nil || condition.Reason != "StoragePending" || !strings.Contains(condition.Message, coreIAMRoleAnnotation) {
+		t.Fatalf("ready condition = %#v, want pending on the role annotation", condition)
 	}
 }
 
@@ -345,7 +283,6 @@ func TestConnectivityStorageRejectsIAMWithoutInlineUsername(t *testing.T) {
 	_, connectivity, storage, err := reconcileStorage(t, connectivityCRD(true),
 		settings.New("pg", "postgres.connectivity.uri", uri, "stack0"),
 		settings.New("aws", "aws.service-account", "aws-role", "stack0"),
-		settings.New("sa", "modules.connectivity.service-account-annotations", "eks.amazonaws.com/role-arn=arn:aws:iam::123456789012:role/connectivity", "stack0"),
 		readyConnectivityDatabase(t, uri),
 	)
 	if err == nil || !strings.Contains(err.Error(), "inline username") {

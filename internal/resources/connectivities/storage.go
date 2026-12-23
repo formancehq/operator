@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,6 +34,7 @@ const (
 	postgresUsernameKey                 = "username"
 	postgresPasswordKey                 = "password"
 	defaultPostgresPort                 = 5432
+	coreIAMRoleAnnotation               = "eks.amazonaws.com/role-arn"
 )
 
 // connectivityConnectionPool mirrors the modules.<module>.database.connection-pool
@@ -51,46 +53,36 @@ type connectivityRuntimeConfig struct {
 	annotations map[string]string
 }
 
-// resolveConnectivityRuntimeConfig keeps the Database provisioner's IAM mode
-// independent of the ServiceAccount selected for Core.
+// resolveConnectivityRuntimeConfig projects the role from the provisioned
+// PostgreSQL ServiceAccount onto the operator-managed Core account.
 func resolveConnectivityRuntimeConfig(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connectivity) (desired connectivityRuntimeConfig, pending string, err error) {
 	connectivity.GetConditions().Delete(v1beta1.ConditionTypeMatch(connectivityStorageCondition))
-
-	desired.annotations, err = settings.GetMapOrEmpty(ctx, stack.Name, "modules", "connectivity", "service-account-annotations")
-	if err != nil {
-		return desired, "", fmt.Errorf("cannot resolve modules.connectivity.service-account-annotations (expected comma-separated annotation key=value pairs)")
-	}
 
 	uri, err := settings.GetURL(ctx, stack.Name, "postgres", "connectivity", "uri")
 	if err != nil {
 		return desired, "", err
 	}
-	iam := false
+	var databaseServiceAccount string
 	if uri != nil {
-		databaseServiceAccount, err := settings.GetAWSServiceAccount(ctx, stack.Name)
+		databaseServiceAccount, err = settings.GetAWSServiceAccount(ctx, stack.Name)
 		if err != nil {
 			return desired, "", err
 		}
-		iam = databaseServiceAccount != ""
-		missing, err := missingConnectivityCRDFields(ctx, requiredConnectivityStorageFields(uri, iam))
+		missing, err := missingConnectivityCRDFields(ctx, requiredConnectivityStorageFields(uri, databaseServiceAccount != ""))
 		if err != nil {
 			return desired, "", err
 		}
 		if len(missing) > 0 {
 			markConnectivityStorageUnsupported(ctx, connectivity, missing)
 			uri = nil
-		} else if iam && desired.annotations["eks.amazonaws.com/role-arn"] == "" {
-			return desired, "configure the eks.amazonaws.com/role-arn annotation in modules.connectivity.service-account-annotations for PostgreSQL IAM", nil
-		}
-	}
-
-	if len(desired.annotations) > 0 {
-		missing, err := missingConnectivityCRDFields(ctx, [][]string{{"serviceAccount", "annotations"}})
-		if err != nil {
-			return desired, "", err
-		}
-		if len(missing) > 0 {
-			return desired, fmt.Sprintf("upgrade the delegated Connectivity CRD to support %s before configuring the Core ServiceAccount", missing[0]), nil
+		} else if databaseServiceAccount != "" {
+			missing, err := missingConnectivityCRDFields(ctx, [][]string{{"serviceAccount", "annotations"}})
+			if err != nil {
+				return desired, "", err
+			}
+			if len(missing) > 0 {
+				return desired, "upgrade the delegated Connectivity CRD to support spec.serviceAccount.annotations for PostgreSQL IAM", nil
+			}
 		}
 	}
 
@@ -108,9 +100,25 @@ func resolveConnectivityRuntimeConfig(ctx Context, stack *v1beta1.Stack, connect
 		return desired, "waiting for the connectivity database to be ready", nil
 	}
 
+	iam := databaseServiceAccount != ""
 	postgresql, err := connectivityPostgresSpec(ctx, stack.Name, database, iam)
 	if err != nil {
 		return desired, "", err
+	}
+	if iam {
+		var account corev1.ServiceAccount
+		key := types.NamespacedName{Namespace: stack.Name, Name: databaseServiceAccount}
+		if err := ctx.GetAPIReader().Get(ctx, key, &account); err != nil {
+			if apierrors.IsNotFound(err) {
+				return desired, "waiting for the PostgreSQL provisioner's ServiceAccount", nil
+			}
+			return desired, "", err
+		}
+		role := account.Annotations[coreIAMRoleAnnotation]
+		if role == "" || !account.DeletionTimestamp.IsZero() {
+			return desired, fmt.Sprintf("waiting for ServiceAccount %s to have a live %s annotation for PostgreSQL IAM", key, coreIAMRoleAnnotation), nil
+		}
+		desired.annotations = map[string]string{coreIAMRoleAnnotation: role}
 	}
 	desired.storage = map[string]any{"postgresql": postgresql}
 	return desired, "", nil

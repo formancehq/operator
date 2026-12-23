@@ -55,19 +55,6 @@ is unavailable. Before removing the global Admin trust bundle, verify an
 authenticated Admin request and a Core-to-connector TLS connection with the
 delegated reference. Ledger TLS and PostgreSQL binding are provisioned separately.
 
-## Core ServiceAccount
-
-The Connectivity Operator creates the default Core ServiceAccount and grants
-it access to the catalogue. Configure its annotations with the
-`modules.connectivity.service-account-annotations` Setting. The value is a
-comma-separated list of `key=value` pairs. An annotation key such as
-`eks.amazonaws.com/role-arn` is written literally to
-`spec.serviceAccount.annotations` on the delegated resource.
-
-Annotations can be configured independently of PostgreSQL. If the delegated
-Connectivity CRD lacks `spec.serviceAccount.annotations`, the Stack Operator
-reports `StoragePending` until the CRD is upgraded.
-
 ## PostgreSQL storage (optional)
 
 Connectivity Core uses PostgreSQL storage only when the stack resolves a
@@ -98,10 +85,13 @@ When the Setting resolves, the Stack Operator:
 Connectivity Core passes Secret values to PostgreSQL as is, so a `?secret=` Secret must hold the raw username and password, as with `secretCredentialsEncoding=raw`. URL-encoded values are not decoded. An inline password is stored in plain text in the delegated resource; use `?secret=` to keep it in a Secret.
 
 With PostgreSQL configured, `aws.service-account` selects IAM for the
-Database provisioner and Core. Set `eks.amazonaws.com/role-arn` through
-`modules.connectivity.service-account-annotations` and configure the role
-to trust the managed Core ServiceAccount. IAM requires an inline URI username.
-Without `aws.service-account`, PostgreSQL uses password authentication.
+Database provisioner and Core. The Stack Operator reads
+`eks.amazonaws.com/role-arn` from the provisioner's ServiceAccount in the
+stack namespace and passes it through `spec.serviceAccount.annotations`.
+The Connectivity Operator creates the Core account and applies the annotation.
+Configure the IAM role to trust the managed Core ServiceAccount as well as the
+provisioner's account. IAM requires an inline URI username. Without
+`aws.service-account`, PostgreSQL uses password authentication.
 
 Core migrates its schema itself by default. `Database` deletion and the
 `clear-database` Setting behave as for other modules. Removing the PostgreSQL
