@@ -44,6 +44,21 @@ Connector certificates may use the namespaced `connectivity-admin` Issuer
 with their own Service DNS names. The CA signing key remains in the issuer
 Secret.
 
+With a delegated Connectivity CRD that supports `spec.api.tls.secretName`,
+the Stack Operator issues a separate serving certificate for
+`connectivity-api.<stack>.svc.cluster.local` using the same per-stack issuer.
+Core serves HTTPS on the existing tenant API Service port 8080. Gateway verifies
+the certificate against an immutable Secret containing only the public CA and
+uses the Service DNS name for TLS verification. The API serving key stays in
+the `connectivity-api-tls-serving` Secret used by Core.
+
+Install the TLS-capable Connectivity Operator, Core image, and delegated CRD
+to enable the backend TLS connection. When the Stack Operator detects the new
+CRD field, it revokes any plaintext Gateway route and waits for certificate
+issuance and for the HTTPS Deployment and Service to converge before publishing
+the verified route. If issuance stalls, check the `connectivity-api-tls-serving`
+Certificate and the `connectivity-admin` Issuer in the stack namespace.
+
 ## PostgreSQL storage (optional)
 
 Connectivity Core uses PostgreSQL storage only when the stack resolves a
@@ -91,7 +106,7 @@ Core account settings reconcile independently.
 
 When the stack has an **Auth** module, the `connectivity-api` is protected like the other stack modules: it validates OIDC bearer tokens against the stack auth issuer. Without an Auth module on the stack, the API runs unauthenticated.
 
-The public gateway route is exposed only after the Operator has verified that the delegated API Deployment and Service match the desired authentication state, including an explicitly unauthenticated state. The route is temporarily revoked while that rollout is changing or cannot be verified, so the module fails closed at the cost of brief API unavailability during those transitions.
+The public gateway route is exposed only after the Operator has verified that the delegated API Deployment and Service match the desired authentication state, including an explicitly unauthenticated state, and the expected backend transport. The route is temporarily revoked while that rollout is changing or cannot be verified, so the module fails closed at the cost of brief API unavailability during those transitions.
 
 During reconciliation, the Operator may adopt same-name ownerless delegated Connectivity and Ledger Credentials resources by setting the expected controller reference, after which it manages their desired state and lifecycle. A resource already controlled by another object is rejected. During teardown, direct reads delete only resources whose controller ownership matches the current Connectivity chain; resources that are foreign-owned or ownerless at that point are preserved. Deletes use UID preconditions so a same-name replacement cannot be removed accidentally. This contract also applies to the scoped Ledger credential.
 

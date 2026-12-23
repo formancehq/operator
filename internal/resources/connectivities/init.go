@@ -160,7 +160,7 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		// A closed ledger gate additionally revokes the ledger Credentials. When
 		// that gate is still open, keep the workload and Credentials but close its
 		// public route: without the delegated API we cannot prove that the currently
-		// serving rollout enforces the desired authentication configuration.
+		// serving rollout enforces the desired authentication and transport configuration.
 		gateClosed, err := ledgerGateClosed(ctx, stack)
 		if err != nil {
 			// The gate could not be determined; a possibly-due teardown must not
@@ -229,6 +229,12 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("connectivity requires a Ledger v3")
 	}
 
+	tlsFields, err := connectivityTLSFieldsSupported(ctx)
+	if err != nil {
+		setCondition(connectivity, metav1.ConditionFalse, "ConnectivityTLSLookupFailed", err.Error())
+		return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
+	}
+
 	// OIDC protection for the connectivity-api, following the same convention
 	// as the other stack modules (ledger, payments): nil when the stack has no
 	// Auth module, otherwise the stack auth issuer plus the scope-checking
@@ -243,7 +249,7 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		setCondition(connectivity, metav1.ConditionFalse, "APIAuthResolveFailed", authErr.Error())
 		return errors.Join(authErr, revokeGatewayHTTPAPI(ctx, connectivity))
 	}
-	existingChanged, authErr := reconcileExistingConnectivityAPIAuth(ctx, stack.Name, connectivity, apiAuth)
+	existingChanged, authErr := reconcileExistingConnectivityAPIAuth(ctx, stack.Name, connectivity, apiAuth, tlsFields.apiSecret)
 	if authErr != nil {
 		setCondition(connectivity, metav1.ConditionFalse, "APIAuthReconcileFailed", authErr.Error())
 		return authErr
@@ -337,15 +343,30 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", runtimePending).WithRequeueAfter(connectivityAPIRetryDelay)
 	}
 
-	servingSecretSupported, caRefSupported, err := connectivityTLSFieldsSupported(ctx)
+	tlsSecret, err := reconcileConnectivityAdminTLS(ctx, stack.Name, connectivity, tlsFields.adminSecret)
 	if err != nil {
 		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSReconcileFailed", err.Error())
 		return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
 	}
-	tlsSecret, err := reconcileConnectivityAdminTLS(ctx, stack.Name, connectivity, servingSecretSupported)
-	if err != nil {
-		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSReconcileFailed", err.Error())
-		return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
+
+	backend := connectivityAPIBackendRef()
+	if tlsFields.apiSecret {
+		gatewayCASecret, err := reconcileConnectivityAPITLS(ctx, stack.Name, connectivity)
+		if err != nil {
+			setCondition(connectivity, metav1.ConditionFalse, "APITLSReconcileFailed", err.Error())
+			return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
+		}
+		if gatewayCASecret == "" {
+			message := "waiting for cert-manager to issue the Connectivity API TLS certificate"
+			setCondition(connectivity, metav1.ConditionFalse, "APITLSPending", message)
+			pending := NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
+			return pendingAfterGatewayRevocation(ctx, connectivity, pending, nil)
+		}
+		backend.TLS = &v1beta1.GatewayBackendTLS{
+			SecretName:  gatewayCASecret,
+			CASecretKey: connectivityAdminCAKey,
+			ServerName:  connectivityAPIServerName(stack.Name),
+		}
 	}
 
 	object := &unstructured.Unstructured{}
@@ -385,16 +406,21 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		if err := applyConnectivityRuntimeConfig(object, runtimeConfig); err != nil {
 			return err
 		}
-		if tlsSecret != "" && servingSecretSupported {
+		if tlsSecret != "" && tlsFields.adminSecret {
 			if err := unstructured.SetNestedField(object.Object, tlsSecret, "spec", "tls", connectivityTLSServingSecretField); err != nil {
 				return err
 			}
 			unstructured.RemoveNestedField(object.Object, "spec", "tls", connectivityTLSCARefField)
-		} else if tlsSecret != "" && caRefSupported {
+		} else if tlsSecret != "" && tlsFields.caRef {
 			if err := unstructured.SetNestedMap(object.Object, map[string]any{
 				"name": tlsSecret,
 				"key":  connectivityAdminCAKey,
 			}, "spec", "tls", connectivityTLSCARefField); err != nil {
+				return err
+			}
+		}
+		if tlsFields.apiSecret {
+			if err := unstructured.SetNestedField(object.Object, connectivityAPITLSSecret, "spec", "api", "tls", connectivityTLSServingSecretField); err != nil {
 				return err
 			}
 		}
@@ -432,7 +458,7 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", message)
 	}
 
-	apiReady, message, err := connectivityAPIAuthRolloutReady(ctx, stack.Name, connectivity, apiAuth)
+	apiReady, message, err := connectivityAPIRolloutReady(ctx, stack.Name, connectivity, apiAuth, tlsFields.apiSecret)
 	if err != nil {
 		setCondition(connectivity, metav1.ConditionFalse, "ConnectivityAPIRolloutFailed", err.Error())
 		return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
@@ -446,7 +472,7 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
 	}
 
-	if tlsSecret == "" || (!servingSecretSupported && !caRefSupported) {
+	if tlsSecret == "" || (!tlsFields.adminSecret && !tlsFields.caRef) {
 		message := "waiting for cert-manager to issue the Connectivity Admin TLS certificate and CA"
 		if tlsSecret != "" {
 			message = "waiting for the delegated Connectivity CRD to support spec.tls.secretName"
@@ -457,9 +483,9 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 	}
 
 	// Expose the tenant API only after the combined Core Deployment has
-	// converged to the desired authentication configuration.
+	// converged to the desired authentication and transport configuration.
 	if err := gatewayhttpapis.Create(ctx, connectivity,
-		gatewayhttpapis.WithRules(gatewayhttpapis.RuleSecuredWithBackend("", connectivityAPIBackendRef())),
+		gatewayhttpapis.WithRules(gatewayhttpapis.RuleSecuredWithBackend("", backend)),
 	); err != nil {
 		setCondition(connectivity, metav1.ConditionFalse, "GatewayReconcileFailed", err.Error())
 		return err
@@ -572,6 +598,7 @@ func reconcileExistingConnectivityAPIAuth(
 	stackName string,
 	connectivity *v1beta1.Connectivity,
 	apiAuth *auths.ProtectedAuthConfiguration,
+	useTLS bool,
 ) (bool, error) {
 	changed, syncErr := updateExistingConnectivityAPIAuth(ctx, stackName, connectivity, apiAuth)
 	if syncErr != nil {
@@ -582,7 +609,10 @@ func reconcileExistingConnectivityAPIAuth(
 	if err != nil || !exposed {
 		return changed, err
 	}
-	ready, _, rolloutErr := connectivityAPIAuthRolloutReady(ctx, stackName, connectivity, apiAuth)
+	if useTLS && !connectivityGatewayUsesTLS(httpAPI, stackName) {
+		return changed, deleteGatewayHTTPAPI(ctx, httpAPI)
+	}
+	ready, _, rolloutErr := connectivityAPIRolloutReady(ctx, stackName, connectivity, apiAuth, useTLS)
 	if ready {
 		return changed, nil
 	}
@@ -982,11 +1012,12 @@ func connectivityResourceReady(object *unstructured.Unstructured) (bool, string)
 	return false, message
 }
 
-func connectivityAPIAuthRolloutReady(
+func connectivityAPIRolloutReady(
 	ctx Context,
 	stackName string,
 	connectivity *v1beta1.Connectivity,
 	apiAuth *auths.ProtectedAuthConfiguration,
+	useTLS bool,
 ) (bool, string, error) {
 	delegated := &unstructured.Unstructured{}
 	delegated.SetGroupVersionKind(connectivityGVK)
@@ -1004,6 +1035,18 @@ func connectivityAPIAuthRolloutReady(
 	}
 	if !connectivityAPIAuthMatches(delegated, apiAuth) {
 		return false, "waiting for the delegated Connectivity to persist API authentication", nil
+	}
+
+	desiredTLSSecret := ""
+	if useTLS {
+		desiredTLSSecret = connectivityAPITLSSecret
+	}
+	apiTLSSecret, _, err := unstructured.NestedString(delegated.Object, "spec", "api", "tls", connectivityTLSServingSecretField)
+	if err != nil {
+		return false, "", err
+	}
+	if apiTLSSecret != desiredTLSSecret {
+		return false, "waiting for the delegated Connectivity to persist API TLS configuration", nil
 	}
 
 	deployment := &appsv1.Deployment{}
@@ -1044,6 +1087,13 @@ func connectivityAPIAuthRolloutReady(
 	}
 	if !connectivityAPIContainerAuthMatches(deployment, apiAuth) {
 		return false, "waiting for the combined Connectivity Deployment to apply authentication", nil
+	}
+	if useTLS {
+		if !connectivityAPIUsesTLS(deployment) {
+			return false, "waiting for the combined Connectivity Deployment to configure API HTTPS", nil
+		}
+	} else if connectivityAPIHasHTTPSProbe(deployment) {
+		return false, "waiting for the combined Connectivity Deployment to apply API transport configuration", nil
 	}
 	if deployment.Spec.Replicas == nil || *deployment.Spec.Replicas != 1 {
 		return false, "waiting for one combined Connectivity replica", nil
@@ -1397,7 +1447,8 @@ func withConnectivityTLSWatches() ReconcilerOption[*v1beta1.Connectivity] {
 	return WithRaw[*v1beta1.Connectivity](func(ctx Context, b *builder.Builder) error {
 		b.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, object client.Object) []reconcile.Request {
 			name := object.GetName()
-			if name != connectivityAdminCA && name != connectivityAdminTLSSecret && !strings.HasPrefix(name, connectivityCASecretPrefix) {
+			if name != connectivityAdminCA && name != connectivityAdminTLSSecret && name != connectivityAPITLSSecret &&
+				!strings.HasPrefix(name, connectivityCASecretPrefix) && !strings.HasPrefix(name, connectivityGatewayCASecretPrefix) {
 				return nil
 			}
 			return mapConnectivityForStack(ctx, object.GetNamespace())

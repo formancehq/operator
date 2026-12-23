@@ -26,6 +26,7 @@ import (
 const (
 	connectivityAdminTLSSecret        = "connectivity-admin-tls"
 	connectivityAdminCA               = "connectivity-admin-ca"
+	connectivityTLSIssuer             = "connectivity-admin"
 	connectivityAdminCAKey            = "ca.crt"
 	connectivityTLSCARefField         = "caSecretRef"
 	connectivityTLSServingSecretField = "secretName"
@@ -39,7 +40,6 @@ var (
 
 func reconcileConnectivityAdminTLS(ctx core.Context, namespace string, owner *v1beta1.Connectivity, useServingSecret bool) (string, error) {
 	const bootstrap = "connectivity-admin-selfsigned"
-	const issuer = "connectivity-admin"
 	dnsName := connectivityDelegatedName + "-admin." + namespace + ".svc.cluster.local"
 
 	resources := []struct {
@@ -58,96 +58,117 @@ func reconcileConnectivityAdminTLS(ctx core.Context, namespace string, owner *v1
 			"usages":      []any{"cert sign", "crl sign"},
 			"issuerRef":   map[string]any{"name": bootstrap, "kind": "Issuer", "group": "cert-manager.io"},
 		}},
-		{connectivityAdminIssuerGVK, issuer, map[string]any{"ca": map[string]any{"secretName": connectivityAdminCA}}},
-		{connectivityAdminCertificateGVK, connectivityAdminTLSSecret, map[string]any{
-			"commonName":  dnsName,
-			"dnsNames":    []any{dnsName},
-			"secretName":  connectivityAdminTLSSecret,
-			"duration":    "2160h",
-			"renewBefore": "360h",
-			"privateKey":  map[string]any{"algorithm": "ECDSA", "size": int64(256), "rotationPolicy": "Always"},
-			"usages":      []any{"digital signature", "server auth"},
-			"issuerRef":   map[string]any{"name": issuer, "kind": "Issuer", "group": "cert-manager.io"},
-		}},
+		{connectivityAdminIssuerGVK, connectivityTLSIssuer, map[string]any{"ca": map[string]any{"secretName": connectivityAdminCA}}},
+		{connectivityAdminCertificateGVK, connectivityAdminTLSSecret, connectivityServingCertificateSpec(dnsName, connectivityAdminTLSSecret)},
 	}
 
 	servingReady := false
 	for _, resource := range resources {
-		object := &unstructured.Unstructured{}
-		object.SetGroupVersionKind(resource.gvk)
-		object.SetNamespace(namespace)
-		object.SetName(resource.name)
-		operation, err := controllerutil.CreateOrUpdate(ctx, ctx.GetClient(), object, func() error {
-			if err := setConnectivityAdminTLSOwner(ctx, owner, object); err != nil {
-				return err
-			}
-			spec, _, err := unstructured.NestedMap(object.Object, "spec")
-			if err != nil {
-				return err
-			}
-			if spec == nil {
-				spec = make(map[string]any)
-			}
-			// Keep cert-manager defaults so the serving Certificate can converge.
-			applyConnectivityTLSFields(spec, resource.spec)
-			return unstructured.SetNestedMap(object.Object, spec, "spec")
-		})
+		ready, err := reconcileConnectivityTLSResource(ctx, namespace, owner, resource.gvk, resource.name, resource.spec)
 		if meta.IsNoMatchError(err) {
 			return "", nil
 		}
 		if err != nil {
-			return "", fmt.Errorf("reconcile Admin TLS %s %s: %w", resource.gvk.Kind, resource.name, err)
+			return "", err
 		}
-		if resource.name == connectivityAdminTLSSecret && operation == controllerutil.OperationResultNone {
-			conditions, _, err := unstructured.NestedSlice(object.Object, "status", "conditions")
-			if err != nil {
-				return "", err
-			}
-			for _, entry := range conditions {
-				condition, ok := entry.(map[string]any)
-				if ok && condition["type"] == "Ready" && condition["status"] == "True" {
-					servingReady = true
-				}
-			}
+		if resource.name == connectivityAdminTLSSecret {
+			servingReady = ready
 		}
 	}
 	if !servingReady {
 		return "", nil
 	}
-	servingSecret, err := readConnectivityAdminTLSSecret(ctx, namespace, connectivityAdminTLSSecret)
+	servingSecret, err := readConnectivityTLSSecret(ctx, namespace, connectivityAdminTLSSecret)
 	if err != nil || servingSecret == nil {
 		return "", err
 	}
 	if len(servingSecret.Data[corev1.TLSPrivateKeyKey]) == 0 {
 		return "", nil
 	}
-	caSecret, err := readConnectivityAdminTLSSecret(ctx, namespace, connectivityAdminCA)
+	caSecret, err := readConnectivityTLSSecret(ctx, namespace, connectivityAdminCA)
 	if err != nil || caSecret == nil {
 		return "", err
 	}
-	publicCA := verifiedConnectivityAdminCA(caSecret.Data[corev1.TLSCertKey], servingSecret.Data[corev1.TLSCertKey], dnsName)
+	publicCA := verifiedConnectivityServingCA(caSecret.Data[corev1.TLSCertKey], servingSecret.Data[corev1.TLSCertKey], dnsName)
 	if len(publicCA) == 0 {
 		return "", nil
 	}
 
 	if useServingSecret {
-		if !bytes.Equal(publicCA, verifiedConnectivityAdminCA(servingSecret.Data[connectivityAdminCAKey], servingSecret.Data[corev1.TLSCertKey], dnsName)) {
+		if !bytes.Equal(publicCA, verifiedConnectivityServingCA(servingSecret.Data[connectivityAdminCAKey], servingSecret.Data[corev1.TLSCertKey], dnsName)) {
 			return "", nil
 		}
-		before := servingSecret.DeepCopy()
-		// Retain cert-manager's controller reference when it owns the issued Secret.
-		if err := controllerutil.SetOwnerReference(owner, servingSecret, ctx.GetScheme()); err != nil {
+		if err := setConnectivityServingSecretOwner(ctx, owner, servingSecret); err != nil {
 			return "", err
-		}
-		if !apiequality.Semantic.DeepEqual(before.OwnerReferences, servingSecret.OwnerReferences) {
-			if err := ctx.GetClient().Patch(ctx, servingSecret, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-				return "", err
-			}
 		}
 		return servingSecret.Name, nil
 	}
 
-	return reconcileConnectivityCASecret(ctx, namespace, owner, publicCA)
+	return reconcileConnectivityCASecret(ctx, namespace, owner, connectivityCASecretName(publicCA), publicCA, nil)
+}
+
+func setConnectivityServingSecretOwner(ctx core.Context, owner *v1beta1.Connectivity, secret *corev1.Secret) error {
+	before := secret.DeepCopy()
+	// Retain cert-manager's controller reference when it owns the issued Secret.
+	if err := controllerutil.SetOwnerReference(owner, secret, ctx.GetScheme()); err != nil {
+		return err
+	}
+	if apiequality.Semantic.DeepEqual(before.OwnerReferences, secret.OwnerReferences) {
+		return nil
+	}
+	return ctx.GetClient().Patch(ctx, secret, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
+func connectivityServingCertificateSpec(dnsName, secretName string) map[string]any {
+	return map[string]any{
+		"commonName":  dnsName,
+		"dnsNames":    []any{dnsName},
+		"secretName":  secretName,
+		"duration":    "2160h",
+		"renewBefore": "360h",
+		"privateKey":  map[string]any{"algorithm": "ECDSA", "size": int64(256), "rotationPolicy": "Always"},
+		"usages":      []any{"digital signature", "server auth"},
+		"issuerRef":   map[string]any{"name": connectivityTLSIssuer, "kind": "Issuer", "group": "cert-manager.io"},
+	}
+}
+
+func reconcileConnectivityTLSResource(ctx core.Context, namespace string, owner *v1beta1.Connectivity, gvk schema.GroupVersionKind, name string, desired map[string]any) (bool, error) {
+	object := &unstructured.Unstructured{}
+	object.SetGroupVersionKind(gvk)
+	object.SetNamespace(namespace)
+	object.SetName(name)
+	operation, err := controllerutil.CreateOrUpdate(ctx, ctx.GetClient(), object, func() error {
+		if err := setConnectivityAdminTLSOwner(ctx, owner, object); err != nil {
+			return err
+		}
+		spec, _, err := unstructured.NestedMap(object.Object, "spec")
+		if err != nil {
+			return err
+		}
+		if spec == nil {
+			spec = make(map[string]any)
+		}
+		// Keep cert-manager defaults so its Certificate can converge.
+		applyConnectivityTLSFields(spec, desired)
+		return unstructured.SetNestedMap(object.Object, spec, "spec")
+	})
+	if err != nil {
+		return false, fmt.Errorf("reconcile Connectivity TLS %s %s: %w", gvk.Kind, name, err)
+	}
+	if gvk != connectivityAdminCertificateGVK || operation != controllerutil.OperationResultNone {
+		return false, nil
+	}
+	conditions, _, err := unstructured.NestedSlice(object.Object, "status", "conditions")
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range conditions {
+		condition, ok := entry.(map[string]any)
+		if ok && condition["type"] == "Ready" && condition["status"] == "True" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func applyConnectivityTLSFields(current, desired map[string]any) {
@@ -162,14 +183,13 @@ func applyConnectivityTLSFields(current, desired map[string]any) {
 	}
 }
 
-func reconcileConnectivityCASecret(ctx core.Context, namespace string, owner *v1beta1.Connectivity, publicCA []byte) (string, error) {
-	name := connectivityCASecretName(publicCA)
+func reconcileConnectivityCASecret(ctx core.Context, namespace string, owner *v1beta1.Connectivity, name string, publicCA []byte, labels map[string]string) (string, error) {
 	key := client.ObjectKey{Namespace: namespace, Name: name}
 	var secret corev1.Secret
 	err := ctx.GetAPIReader().Get(ctx, key, &secret)
 	if apierrors.IsNotFound(err) {
 		projection := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name, Labels: labels},
 			Type:       corev1.SecretTypeOpaque,
 			Immutable:  ptr.To(true),
 			Data:       map[string][]byte{connectivityAdminCAKey: publicCA},
@@ -196,12 +216,21 @@ func reconcileConnectivityCASecret(ctx core.Context, namespace string, owner *v1
 		len(secret.Data) != 1 || !bytes.Equal(secret.Data[connectivityAdminCAKey], publicCA) {
 		return "", fmt.Errorf("Connectivity CA Secret %s does not contain the expected immutable CA", key)
 	}
+	for label, value := range labels {
+		if secret.Labels[label] != value {
+			return "", fmt.Errorf("Connectivity CA Secret %s does not have the expected label %s", key, label)
+		}
+	}
 	return name, nil
 }
 
 func connectivityCASecretName(publicCA []byte) string {
+	return connectivityCASecretPrefix + connectivityCAFingerprint(publicCA)
+}
+
+func connectivityCAFingerprint(publicCA []byte) string {
 	digest := sha256.Sum256(publicCA)
-	return fmt.Sprintf("%s%x", connectivityCASecretPrefix, digest[:20])
+	return fmt.Sprintf("%x", digest[:20])
 }
 
 func setConnectivityAdminTLSOwner(ctx core.Context, owner *v1beta1.Connectivity, object client.Object) error {
@@ -215,14 +244,14 @@ func setConnectivityAdminTLSOwner(ctx core.Context, owner *v1beta1.Connectivity,
 	return controllerutil.SetControllerReference(owner, object, ctx.GetScheme())
 }
 
-func readConnectivityAdminTLSSecret(ctx core.Context, namespace, name string) (*corev1.Secret, error) {
+func readConnectivityTLSSecret(ctx core.Context, namespace, name string) (*corev1.Secret, error) {
 	var secret corev1.Secret
 	err := ctx.GetAPIReader().Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &secret)
 	if apierrors.IsNotFound(err) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read Connectivity Admin TLS Secret %s: %w", name, err)
+		return nil, fmt.Errorf("read Connectivity TLS Secret %s: %w", name, err)
 	}
 	if secret.Type != corev1.SecretTypeTLS || !secret.DeletionTimestamp.IsZero() {
 		return nil, nil
@@ -230,7 +259,7 @@ func readConnectivityAdminTLSSecret(ctx core.Context, namespace, name string) (*
 	return &secret, nil
 }
 
-func verifiedConnectivityAdminCA(caPEM, servingPEM []byte, dnsName string) []byte {
+func verifiedConnectivityServingCA(caPEM, servingPEM []byte, dnsName string) []byte {
 	caBlock, rest := pem.Decode(caPEM)
 	if caBlock == nil || caBlock.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
 		return nil
@@ -257,23 +286,31 @@ func verifiedConnectivityAdminCA(caPEM, servingPEM []byte, dnsName string) []byt
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw})
 }
 
-func connectivityTLSFieldsSupported(ctx core.Context) (servingSecret, caRef bool, err error) {
+type connectivityTLSFields struct {
+	adminSecret, caRef, apiSecret bool
+}
+
+func connectivityTLSFieldsSupported(ctx core.Context) (connectivityTLSFields, error) {
 	crd := &apiextensionsv1.CustomResourceDefinition{}
-	err = ctx.GetAPIReader().Get(ctx, client.ObjectKey{Name: "connectivities." + connectivityGVK.Group}, crd)
+	err := ctx.GetAPIReader().Get(ctx, client.ObjectKey{Name: "connectivities." + connectivityGVK.Group}, crd)
 	if apierrors.IsNotFound(err) {
-		return false, false, nil
+		return connectivityTLSFields{}, nil
 	}
 	if err != nil {
-		return false, false, fmt.Errorf("read delegated Connectivity CRD: %w", err)
+		return connectivityTLSFields{}, fmt.Errorf("read delegated Connectivity CRD: %w", err)
 	}
 	for _, version := range crd.Spec.Versions {
 		if version.Name == connectivityGVK.Version && version.Served && version.Schema != nil && version.Schema.OpenAPIV3Schema != nil {
 			spec := version.Schema.OpenAPIV3Schema.Properties["spec"]
 			tls := spec.Properties["tls"]
 			ref := tls.Properties[connectivityTLSCARefField]
-			return tls.Properties[connectivityTLSServingSecretField].Type == "string",
-				ref.Properties["name"].Type == "string" && ref.Properties["key"].Type == "string", nil
+			apiTLS := spec.Properties["api"].Properties["tls"]
+			return connectivityTLSFields{
+				adminSecret: tls.Properties[connectivityTLSServingSecretField].Type == "string",
+				caRef:       ref.Properties["name"].Type == "string" && ref.Properties["key"].Type == "string",
+				apiSecret:   apiTLS.Properties[connectivityTLSServingSecretField].Type == "string",
+			}, nil
 		}
 	}
-	return false, false, nil
+	return connectivityTLSFields{}, nil
 }

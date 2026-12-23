@@ -2153,9 +2153,9 @@ func TestConnectivityAPIAuthRolloutRejectsForeignOwnedDelegatedConnectivity(t *t
 	}
 	ctx := newReconcileTestContext(t, delegated, deployment)
 
-	ready, _, err := connectivityAPIAuthRolloutReady(ctx, "stack0", expectedConnectivity, &auths.ProtectedAuthConfiguration{
+	ready, _, err := connectivityAPIRolloutReady(ctx, "stack0", expectedConnectivity, &auths.ProtectedAuthConfiguration{
 		Issuer: "https://stack0.example.com/api/auth",
-	})
+	}, false)
 	if ready {
 		t.Fatal("foreign-owned delegated Connectivity allowed gateway reopening")
 	}
@@ -2228,9 +2228,9 @@ func TestConnectivityAPIAuthRolloutRejectsForeignOwnedService(t *testing.T) {
 	}}
 	ctx := newReconcileTestContext(t, delegated, deployment, service)
 
-	ready, _, err := connectivityAPIAuthRolloutReady(ctx, "stack0", expectedConnectivity, &auths.ProtectedAuthConfiguration{
+	ready, _, err := connectivityAPIRolloutReady(ctx, "stack0", expectedConnectivity, &auths.ProtectedAuthConfiguration{
 		Issuer: "https://stack0.example.com/api/auth",
-	})
+	}, false)
 	if ready {
 		t.Fatal("foreign-owned connectivity API Service allowed gateway reopening")
 	}
@@ -2369,7 +2369,7 @@ func TestReconcileExistingConnectivityAPIAuthRevokesGatewayBeforePatch(t *testin
 	}
 
 	changed, err := reconcileExistingConnectivityAPIAuth(ctx, connectivity.Spec.Stack, connectivity,
-		&auths.ProtectedAuthConfiguration{Issuer: "https://stack0.example.com/api/auth"})
+		&auths.ProtectedAuthConfiguration{Issuer: "https://stack0.example.com/api/auth"}, false)
 	if err != nil {
 		t.Fatalf("reconcileExistingConnectivityAPIAuth() returned %v", err)
 	}
@@ -3699,6 +3699,9 @@ func TestConnectivityReconcileKeepsGatewayClosedUntilAPIAuthRollout(t *testing.T
 	if !gatewayHTTPAPIExists(t, ctx, stack.Name) {
 		t.Fatal("GatewayHTTPAPI was not restored after the authenticated rollout completed")
 	}
+	t.Run("gateway upgrades from HTTP to verified TLS", func(t *testing.T) {
+		testConnectivityGatewayTLSUpgrade(t, ctx, stack, connectivity, apiDeployment, crd)
+	})
 }
 
 func TestConnectivityReconcileClearsAPIAuthWhenStackHasNoAuth(t *testing.T) {
