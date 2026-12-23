@@ -320,17 +320,15 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", message)
 	}
 
-	// Optional PostgreSQL store: only stacks resolving postgres.connectivity.uri
-	// get a Database and spec.storage. Core migrates its schema itself, so no
-	// migration Job is rendered.
-	storage, storagePending, err := resolveConnectivityStorage(ctx, stack, connectivity)
+	// Project PostgreSQL storage and its optional IAM role to Core.
+	runtimeConfig, runtimePending, err := resolveConnectivityRuntimeConfig(ctx, stack, connectivity)
 	if err != nil {
 		setCondition(connectivity, metav1.ConditionFalse, "StorageResolveFailed", err.Error())
 		return err
 	}
-	if storagePending != "" {
-		setCondition(connectivity, metav1.ConditionFalse, "StoragePending", storagePending)
-		return NewPendingError().WithMessage("%s", storagePending)
+	if runtimePending != "" {
+		setCondition(connectivity, metav1.ConditionFalse, "StoragePending", runtimePending)
+		return NewPendingError().WithMessage("%s", runtimePending).WithRequeueAfter(connectivityAPIRetryDelay)
 	}
 
 	caSecret, err := reconcileConnectivityAdminTLS(ctx, stack.Name, connectivity)
@@ -382,7 +380,7 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		if err := applyConnectivityMonitoring(object, monitoringConfiguration); err != nil {
 			return err
 		}
-		if err := applyConnectivityStorage(object, storage); err != nil {
+		if err := applyConnectivityRuntimeConfig(object, runtimeConfig); err != nil {
 			return err
 		}
 		if caRefSupported {
