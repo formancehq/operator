@@ -1168,6 +1168,9 @@ func newReconcileTestContext(t *testing.T, objs ...client.Object) credsTestConte
 	s.AddKnownTypeWithName(connectivityGVK.GroupVersion().WithKind(connectivityGVK.Kind+"List"), &unstructured.UnstructuredList{})
 	s.AddKnownTypeWithName(ledgerCredentialsGVK, &unstructured.Unstructured{})
 	s.AddKnownTypeWithName(ledgerCredentialsGVK.GroupVersion().WithKind(ledgerCredentialsGVK.Kind+"List"), &unstructured.UnstructuredList{})
+	s.AddKnownTypeWithName(connectivityAdminIssuerGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(connectivityAdminCertificateGVK, &unstructured.Unstructured{})
+
 	return credsTestContext{
 		Context: context.Background(),
 		scheme:  s,
@@ -3528,6 +3531,19 @@ func TestConnectivityReconcileKeepsGatewayClosedUntilAPIAuthRollout(t *testing.T
 	if err := Reconcile(ctx, stack, connectivity, "v1.0.0"); !core.IsApplicationError(err) {
 		t.Fatalf("Reconcile() returned %v, want pending after removing the split API image overrides", err)
 	}
+	if err := Reconcile(ctx, stack, connectivity, "v1.0.0"); !core.IsApplicationError(err) {
+		t.Fatalf("Reconcile() returned %v, want pending while cert-manager issues Admin TLS", err)
+	}
+	if gatewayHTTPAPIExists(t, ctx, stack.Name) {
+		t.Fatal("GatewayHTTPAPI was exposed before Admin TLS issuance")
+	}
+	cert := &unstructured.Unstructured{}
+	cert.SetGroupVersionKind(connectivityAdminCertificateGVK)
+	if err := ctx.GetClient().Get(ctx, client.ObjectKey{Namespace: stack.Name, Name: connectivityAdminTLSSecret}, cert); err != nil {
+		t.Fatal(err)
+	}
+	markConnectivityAdminCertificateReady(t, ctx, cert)
+	createConnectivityAdminTLSSecret(t, ctx, stack.Name)
 	if err := Reconcile(ctx, stack, connectivity, "v1.0.0"); err != nil {
 		t.Fatalf("Reconcile() with a converged unauthenticated API returned %v", err)
 	}

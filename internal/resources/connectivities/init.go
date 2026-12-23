@@ -333,6 +333,12 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", storagePending)
 	}
 
+	tlsReady, err := reconcileConnectivityAdminTLS(ctx, stack.Name, connectivity)
+	if err != nil {
+		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSReconcileFailed", err.Error())
+		return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
+	}
+
 	object := &unstructured.Unstructured{}
 	object.SetGroupVersionKind(connectivityGVK)
 	object.SetNamespace(stack.Name)
@@ -416,6 +422,13 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		}
 		setCondition(connectivity, metav1.ConditionFalse, "ConnectivityAPIPending", message)
 		return NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
+	}
+
+	if !tlsReady {
+		message := "waiting for cert-manager to issue the Connectivity Admin TLS Secret"
+		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSPending", message)
+		pending := NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
+		return pendingAfterGatewayRevocation(ctx, connectivity, pending, nil)
 	}
 
 	// Expose the tenant API only after the combined Core Deployment has
