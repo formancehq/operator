@@ -2,6 +2,7 @@ package connectivities
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -24,7 +26,8 @@ const (
 	connectivityAdminTLSSecret = "connectivity-admin-tls"
 	connectivityAdminCA        = "connectivity-admin-ca"
 	connectivityAdminCAKey     = "ca.crt"
-	connectivityAdminCAField   = "adminTLSCARef"
+	connectivityTLSCARefField  = "caSecretRef"
+	connectivityCASecretPrefix = "connectivity-ca-"
 )
 
 var (
@@ -32,7 +35,7 @@ var (
 	connectivityAdminCertificateGVK = connectivityAdminIssuerGVK.GroupVersion().WithKind("Certificate")
 )
 
-func reconcileConnectivityAdminTLS(ctx core.Context, namespace string, owner *v1beta1.Connectivity) (bool, error) {
+func reconcileConnectivityAdminTLS(ctx core.Context, namespace string, owner *v1beta1.Connectivity) (string, error) {
 	const bootstrap = "connectivity-admin-selfsigned"
 	const issuer = "connectivity-admin"
 	dnsName := connectivityDelegatedName + "-admin." + namespace + ".svc.cluster.local"
@@ -79,15 +82,15 @@ func reconcileConnectivityAdminTLS(ctx core.Context, namespace string, owner *v1
 			return unstructured.SetNestedMap(object.Object, resource.spec, "spec")
 		})
 		if meta.IsNoMatchError(err) {
-			return false, nil
+			return "", nil
 		}
 		if err != nil {
-			return false, fmt.Errorf("reconcile Admin TLS %s %s: %w", resource.gvk.Kind, resource.name, err)
+			return "", fmt.Errorf("reconcile Admin TLS %s %s: %w", resource.gvk.Kind, resource.name, err)
 		}
 		if resource.name == connectivityAdminTLSSecret && operation == controllerutil.OperationResultNone {
 			conditions, _, err := unstructured.NestedSlice(object.Object, "status", "conditions")
 			if err != nil {
-				return false, err
+				return "", err
 			}
 			for _, entry := range conditions {
 				condition, ok := entry.(map[string]any)
@@ -98,37 +101,67 @@ func reconcileConnectivityAdminTLS(ctx core.Context, namespace string, owner *v1
 		}
 	}
 	if !servingReady {
-		return false, nil
+		return "", nil
 	}
 	servingSecret, err := readConnectivityAdminTLSSecret(ctx, namespace, connectivityAdminTLSSecret)
 	if err != nil || servingSecret == nil {
-		return false, err
+		return "", err
 	}
 	if len(servingSecret.Data[corev1.TLSPrivateKeyKey]) == 0 {
-		return false, nil
+		return "", nil
 	}
 	caSecret, err := readConnectivityAdminTLSSecret(ctx, namespace, connectivityAdminCA)
 	if err != nil || caSecret == nil {
-		return false, err
+		return "", err
 	}
 	publicCA := verifiedConnectivityAdminCA(caSecret.Data[corev1.TLSCertKey], servingSecret.Data[corev1.TLSCertKey], dnsName)
 	if len(publicCA) == 0 {
-		return false, nil
+		return "", nil
 	}
 
-	configMap := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: connectivityAdminCA}}
-	_, err = controllerutil.CreateOrUpdate(ctx, ctx.GetClient(), configMap, func() error {
-		if err := setConnectivityAdminTLSOwner(ctx, owner, configMap); err != nil {
-			return err
+	return reconcileConnectivityCASecret(ctx, namespace, owner, publicCA)
+}
+
+func reconcileConnectivityCASecret(ctx core.Context, namespace string, owner *v1beta1.Connectivity, publicCA []byte) (string, error) {
+	name := connectivityCASecretName(publicCA)
+	key := client.ObjectKey{Namespace: namespace, Name: name}
+	var secret corev1.Secret
+	err := ctx.GetAPIReader().Get(ctx, key, &secret)
+	if apierrors.IsNotFound(err) {
+		projection := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+			Type:       corev1.SecretTypeOpaque,
+			Immutable:  ptr.To(true),
+			Data:       map[string][]byte{connectivityAdminCAKey: publicCA},
 		}
-		configMap.Data = map[string]string{connectivityAdminCAKey: string(publicCA)}
-		configMap.BinaryData = nil
-		return nil
-	})
-	if err != nil {
-		return false, fmt.Errorf("reconcile Connectivity Admin CA ConfigMap: %w", err)
+		if err := setConnectivityAdminTLSOwner(ctx, owner, projection); err != nil {
+			return "", err
+		}
+		err = ctx.GetClient().Create(ctx, projection)
+		if err == nil {
+			return name, nil
+		}
+		if !apierrors.IsAlreadyExists(err) {
+			return "", fmt.Errorf("create Connectivity CA Secret %s: %w", key, err)
+		}
+		err = ctx.GetAPIReader().Get(ctx, key, &secret)
 	}
-	return true, nil
+	if err != nil {
+		return "", fmt.Errorf("read Connectivity CA Secret %s: %w", key, err)
+	}
+	if !controllerRefMatches(metav1.GetControllerOf(&secret), v1beta1.GroupVersion.WithKind("Connectivity"), owner) {
+		return "", fmt.Errorf("Connectivity CA Secret %s is not controlled by the stack Connectivity", key)
+	}
+	if !secret.DeletionTimestamp.IsZero() || secret.Type != corev1.SecretTypeOpaque || !ptr.Deref(secret.Immutable, false) ||
+		len(secret.Data) != 1 || !bytes.Equal(secret.Data[connectivityAdminCAKey], publicCA) {
+		return "", fmt.Errorf("Connectivity CA Secret %s does not contain the expected immutable CA", key)
+	}
+	return name, nil
+}
+
+func connectivityCASecretName(publicCA []byte) string {
+	digest := sha256.Sum256(publicCA)
+	return fmt.Sprintf("%s%x", connectivityCASecretPrefix, digest[:20])
 }
 
 func setConnectivityAdminTLSOwner(ctx core.Context, owner *v1beta1.Connectivity, object client.Object) error {
@@ -184,7 +217,7 @@ func verifiedConnectivityAdminCA(caPEM, servingPEM []byte, dnsName string) []byt
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw})
 }
 
-func connectivityAdminCARefSupported(ctx core.Context) (bool, error) {
+func connectivityTLSCARefSupported(ctx core.Context) (bool, error) {
 	crd := &apiextensionsv1.CustomResourceDefinition{}
 	err := ctx.GetAPIReader().Get(ctx, client.ObjectKey{Name: "connectivities." + connectivityGVK.Group}, crd)
 	if apierrors.IsNotFound(err) {
@@ -196,8 +229,9 @@ func connectivityAdminCARefSupported(ctx core.Context) (bool, error) {
 	for _, version := range crd.Spec.Versions {
 		if version.Name == connectivityGVK.Version && version.Served && version.Schema != nil && version.Schema.OpenAPIV3Schema != nil {
 			spec := version.Schema.OpenAPIV3Schema.Properties["spec"]
-			_, supported := spec.Properties[connectivityAdminCAField]
-			return supported, nil
+			tls := spec.Properties["tls"]
+			ref := tls.Properties[connectivityTLSCARefField]
+			return ref.Properties["name"].Type == "string" && ref.Properties["key"].Type == "string", nil
 		}
 	}
 	return false, nil

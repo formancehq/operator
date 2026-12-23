@@ -333,15 +333,15 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", storagePending)
 	}
 
-	tlsReady, err := reconcileConnectivityAdminTLS(ctx, stack.Name, connectivity)
+	caSecret, err := reconcileConnectivityAdminTLS(ctx, stack.Name, connectivity)
 	if err != nil {
 		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSReconcileFailed", err.Error())
 		return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
 	}
 
 	caRefSupported := false
-	if tlsReady {
-		caRefSupported, err = connectivityAdminCARefSupported(ctx)
+	if caSecret != "" {
+		caRefSupported, err = connectivityTLSCARefSupported(ctx)
 		if err != nil {
 			setCondition(connectivity, metav1.ConditionFalse, "AdminTLSReconcileFailed", err.Error())
 			return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
@@ -387,9 +387,9 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		}
 		if caRefSupported {
 			if err := unstructured.SetNestedMap(object.Object, map[string]any{
-				"name": connectivityAdminCA,
+				"name": caSecret,
 				"key":  connectivityAdminCAKey,
-			}, "spec", connectivityAdminCAField); err != nil {
+			}, "spec", "tls", connectivityTLSCARefField); err != nil {
 				return err
 			}
 		}
@@ -441,10 +441,10 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
 	}
 
-	if !tlsReady || !caRefSupported {
+	if !caRefSupported {
 		message := "waiting for cert-manager to issue the Connectivity Admin TLS certificate and CA"
-		if tlsReady {
-			message = "waiting for the delegated Connectivity CRD to support spec.adminTLSCARef"
+		if caSecret != "" {
+			message = "waiting for the delegated Connectivity CRD to support spec.tls.caSecretRef"
 		}
 		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSPending", message)
 		pending := NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
@@ -1388,10 +1388,11 @@ func connectivityStackFromCredentials(object client.Object) (string, bool) {
 	return stack, true
 }
 
-func withConnectivityAdminTLSSecretWatch() ReconcilerOption[*v1beta1.Connectivity] {
+func withConnectivityTLSWatches() ReconcilerOption[*v1beta1.Connectivity] {
 	return WithRaw[*v1beta1.Connectivity](func(ctx Context, b *builder.Builder) error {
 		b.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, object client.Object) []reconcile.Request {
-			if object.GetName() != connectivityAdminCA && object.GetName() != connectivityAdminTLSSecret {
+			name := object.GetName()
+			if name != connectivityAdminCA && name != connectivityAdminTLSSecret && !strings.HasPrefix(name, connectivityCASecretPrefix) {
 				return nil
 			}
 			return mapConnectivityForStack(ctx, object.GetNamespace())
@@ -1406,10 +1407,9 @@ func connectivityReconcilerOptions() []ReconcilerOption[*v1beta1.Connectivity] {
 		WithOwn[*v1beta1.Connectivity](&v1beta1.GatewayHTTPAPI{}),
 		WithOwn[*v1beta1.Connectivity](&v1beta1.Database{}),
 		WithOwn[*v1beta1.Connectivity](&v1beta1.ResourceReference{}),
-		WithOwn[*v1beta1.Connectivity](&corev1.ConfigMap{}),
 		withConnectivityClusterWatch(),
 		withLedgerCredentialsWatch(),
-		withConnectivityAdminTLSSecretWatch(),
+		withConnectivityTLSWatches(),
 		WithWatchSettings[*v1beta1.Connectivity](),
 		WithUnsatisfiedRequirementsHandler(handleUnsatisfiedLedgerRequirement),
 		WithWatchDependency[*v1beta1.Connectivity](&v1beta1.Auth{}),

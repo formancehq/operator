@@ -1,6 +1,7 @@
 package connectivities
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -8,7 +9,6 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
-	"reflect"
 	"testing"
 	"time"
 
@@ -25,14 +25,14 @@ func TestConnectivityAdminTLSReconcilesAndWaitsForServingSecret(t *testing.T) {
 	ctx := newReconcileTestContext(t)
 	owner := &v1beta1.Connectivity{ObjectMeta: metav1.ObjectMeta{Name: "stack0", UID: "connectivity-uid"}}
 
-	ready, err := reconcileConnectivityAdminTLS(ctx, "stack0", owner)
-	if err != nil || ready {
-		t.Fatalf("initial reconcile = %v, %v; want pending", ready, err)
+	projection, err := reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	if err != nil || projection != "" {
+		t.Fatalf("initial reconcile = %v, %v; want pending", projection, err)
 	}
 	cert := &unstructured.Unstructured{}
 	cert.SetGroupVersionKind(connectivityAdminCertificateGVK)
-	key := client.ObjectKey{Namespace: "stack0", Name: connectivityAdminTLSSecret}
-	if err := ctx.GetClient().Get(ctx, key, cert); err != nil {
+	servingCertificateKey := client.ObjectKey{Namespace: "stack0", Name: connectivityAdminTLSSecret}
+	if err := ctx.GetClient().Get(ctx, servingCertificateKey, cert); err != nil {
 		t.Fatal(err)
 	}
 	if ref := metav1.GetControllerOf(cert); ref == nil || ref.UID != owner.UID {
@@ -43,87 +43,103 @@ func TestConnectivityAdminTLSReconcilesAndWaitsForServingSecret(t *testing.T) {
 		t.Fatalf("unexpected serving names: %v, %v", dns, err)
 	}
 	markConnectivityAdminCertificateReady(t, ctx, cert)
-	ready, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
-	if err != nil || ready {
-		t.Fatalf("reconcile without Secret = %v, %v; want pending", ready, err)
+	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	if err != nil || projection != "" {
+		t.Fatalf("reconcile without Secret = %v, %v; want pending", projection, err)
 	}
 	caSecret, servingSecret := newConnectivityAdminTLSSecrets(t, "stack0")
 	if err := ctx.GetClient().Create(ctx, servingSecret); err != nil {
 		t.Fatal(err)
 	}
-	ready, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
-	if err != nil || ready {
-		t.Fatalf("reconcile without issuer Secret = %v, %v; want pending", ready, err)
+	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	if err != nil || projection != "" {
+		t.Fatalf("reconcile without issuer Secret = %v, %v; want pending", projection, err)
 	}
-	configMapKey := client.ObjectKey{Namespace: "stack0", Name: connectivityAdminCA}
-	if err := ctx.GetClient().Get(ctx, configMapKey, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("get ConfigMap without issuer Secret = %v, want NotFound", err)
+	key := client.ObjectKey{Namespace: "stack0", Name: connectivityCASecretName(caSecret.Data[corev1.TLSCertKey])}
+	if err := ctx.GetClient().Get(ctx, key, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("get public CA Secret without issuer Secret = %v, want NotFound", err)
 	}
 	if err := ctx.GetClient().Create(ctx, caSecret); err != nil {
 		t.Fatal(err)
 	}
-	ready, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
-	if err != nil || !ready {
-		t.Fatalf("reconcile with issued Secret = %v, %v; want ready", ready, err)
+	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	if err != nil || projection != key.Name {
+		t.Fatalf("reconcile with issued Secret = %q, %v; want %q", projection, err, key.Name)
 	}
-	configMap := &corev1.ConfigMap{}
-	if err := ctx.GetClient().Get(ctx, configMapKey, configMap); err != nil {
+	caProjection := &corev1.Secret{}
+	if err := ctx.GetClient().Get(ctx, key, caProjection); err != nil {
 		t.Fatal(err)
 	}
-	if ref := metav1.GetControllerOf(configMap); !controllerRefMatches(ref, v1beta1.GroupVersion.WithKind("Connectivity"), owner) {
-		t.Fatalf("CA ConfigMap has wrong controller owner: %v", ref)
+	if ref := metav1.GetControllerOf(caProjection); !controllerRefMatches(ref, v1beta1.GroupVersion.WithKind("Connectivity"), owner) {
+		t.Fatalf("CA Secret has wrong controller owner: %v", ref)
 	}
-	assertConnectivityAdminCA(t, configMap, caSecret)
+	assertConnectivityCASecret(t, caProjection, caSecret)
+	oldCA := caSecret.DeepCopy()
+	firstRV := caProjection.ResourceVersion
+
+	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	if err != nil || projection != key.Name {
+		t.Fatalf("reconcile without a CA change = %q, %v; want %q", projection, err, key.Name)
+	}
+	if err := ctx.GetClient().Get(ctx, key, caProjection); err != nil {
+		t.Fatal(err)
+	}
+	if caProjection.ResourceVersion != firstRV {
+		t.Fatalf("projection RV changed to %q without a CA change", caProjection.ResourceVersion)
+	}
 
 	newCA, newServing := newConnectivityAdminTLSSecrets(t, "stack0")
 	caSecret.Data[corev1.TLSCertKey] = newCA.Data[corev1.TLSCertKey]
 	if err := ctx.GetClient().Update(ctx, caSecret); err != nil {
 		t.Fatal(err)
 	}
-	ready, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
-	if err != nil || ready {
-		t.Fatalf("reconcile with leaf from previous CA = %v, %v; want pending", ready, err)
+	newKey := client.ObjectKey{Namespace: "stack0", Name: connectivityCASecretName(caSecret.Data[corev1.TLSCertKey])}
+	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	if err != nil || projection != "" {
+		t.Fatalf("reconcile with leaf from previous CA = %q, %v; want pending", projection, err)
 	}
-	previousCA := configMap.Data[connectivityAdminCAKey]
-	if err := ctx.GetClient().Get(ctx, configMapKey, configMap); err != nil {
-		t.Fatal(err)
-	}
-	if configMap.Data[connectivityAdminCAKey] != previousCA {
-		t.Fatal("projection changed before leaf was reissued")
+	if err := ctx.GetClient().Get(ctx, newKey, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("get public CA Secret before leaf reissuance = %v, want NotFound", err)
 	}
 	servingSecret.Data[corev1.TLSCertKey] = newServing.Data[corev1.TLSCertKey]
 	if err := ctx.GetClient().Update(ctx, servingSecret); err != nil {
 		t.Fatal(err)
 	}
-	ready, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
-	if err != nil || !ready {
-		t.Fatalf("reconcile after leaf reissuance = %v, %v; want ready", ready, err)
+	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	if err != nil || projection != newKey.Name || projection == key.Name {
+		t.Fatalf("reconcile after leaf reissuance = %q, %v; want new projection %q", projection, err, newKey.Name)
 	}
-	if err := ctx.GetClient().Get(ctx, configMapKey, configMap); err != nil {
+	if err := ctx.GetClient().Get(ctx, key, caProjection); err != nil {
 		t.Fatal(err)
 	}
-	assertConnectivityAdminCA(t, configMap, newCA)
+	assertConnectivityCASecret(t, caProjection, oldCA)
+	currentProjection := &corev1.Secret{}
+	if err := ctx.GetClient().Get(ctx, newKey, currentProjection); err != nil {
+		t.Fatal(err)
+	}
+	assertConnectivityCASecret(t, currentProjection, newCA)
 
-	configMap.OwnerReferences = nil
-	if err := ctx.GetClient().Update(ctx, configMap); err != nil {
+	currentProjection.OwnerReferences = nil
+	if err := ctx.GetClient().Update(ctx, currentProjection); err != nil {
 		t.Fatal(err)
 	}
-	ready, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
-	if err == nil || ready {
-		t.Fatalf("reconcile with unowned ConfigMap = %v, %v; want rejection", ready, err)
+	projection, err = reconcileConnectivityAdminTLS(ctx, "stack0", owner)
+	if err == nil || projection != "" {
+		t.Fatalf("reconcile with unowned CA Secret = %q, %v; want rejection", projection, err)
 	}
-	if err := ctx.GetClient().Get(ctx, configMapKey, configMap); err != nil {
+	if err := ctx.GetClient().Get(ctx, newKey, currentProjection); err != nil {
 		t.Fatal(err)
 	}
-	if metav1.GetControllerOf(configMap) != nil {
-		t.Fatal("unowned CA ConfigMap was adopted")
+	if metav1.GetControllerOf(currentProjection) != nil {
+		t.Fatal("unowned CA Secret was adopted")
 	}
 }
 
-func assertConnectivityAdminCA(t *testing.T, configMap *corev1.ConfigMap, ca *corev1.Secret) {
+func assertConnectivityCASecret(t *testing.T, projection, ca *corev1.Secret) {
 	t.Helper()
-	if !reflect.DeepEqual(configMap.Data, map[string]string{connectivityAdminCAKey: string(ca.Data[corev1.TLSCertKey])}) || len(configMap.BinaryData) != 0 {
-		t.Fatal("projection differs from the public CA certificate")
+	if projection.Type != corev1.SecretTypeOpaque || projection.Immutable == nil || !*projection.Immutable ||
+		len(projection.Data) != 1 || !bytes.Equal(projection.Data[connectivityAdminCAKey], ca.Data[corev1.TLSCertKey]) {
+		t.Fatal("projection must contain only the immutable public CA certificate")
 	}
 }
 

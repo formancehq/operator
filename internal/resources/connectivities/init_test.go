@@ -3488,6 +3488,9 @@ func TestConnectivityReconcileKeepsGatewayClosedUntilAPIAuthRollout(t *testing.T
 	if err := unstructured.SetNestedSlice(delegated.Object, []any{map[string]any{"name": "old-api-pull-secret"}}, "spec", "api", "imagePullSecrets"); err != nil {
 		t.Fatal(err)
 	}
+	if err := unstructured.SetNestedField(delegated.Object, "serving-tls", "spec", "tls", "serverSecretRef", "name"); err != nil {
+		t.Fatal(err)
+	}
 	if err := ctx.GetClient().Update(ctx, delegated); err != nil {
 		t.Fatalf("mark delegated Connectivity ready: %v", err)
 	}
@@ -3556,7 +3559,7 @@ func TestConnectivityReconcileKeepsGatewayClosedUntilAPIAuthRollout(t *testing.T
 	if err := ctx.GetClient().Get(ctx, client.ObjectKeyFromObject(delegated), delegated); err != nil {
 		t.Fatal(err)
 	}
-	if _, found, err := unstructured.NestedMap(delegated.Object, "spec", connectivityAdminCAField); err != nil || found {
+	if _, found, err := unstructured.NestedMap(delegated.Object, "spec", "tls", connectivityTLSCARefField); err != nil || found {
 		t.Fatalf("Admin CA reference written against the old CRD (found=%v, error=%v)", found, err)
 	}
 	crd := &apiextensionsv1.CustomResourceDefinition{
@@ -3565,7 +3568,11 @@ func TestConnectivityReconcileKeepsGatewayClosedUntilAPIAuthRollout(t *testing.T
 			Name: connectivityGVK.Version, Served: true,
 			Schema: &apiextensionsv1.CustomResourceValidation{OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
 				Properties: map[string]apiextensionsv1.JSONSchemaProps{"spec": {
-					Properties: map[string]apiextensionsv1.JSONSchemaProps{connectivityAdminCAField: {Type: "object"}},
+					Properties: map[string]apiextensionsv1.JSONSchemaProps{"tls": {
+						Properties: map[string]apiextensionsv1.JSONSchemaProps{connectivityTLSCARefField: {
+							Properties: map[string]apiextensionsv1.JSONSchemaProps{"name": {Type: "string"}, "key": {Type: "string"}},
+						}},
+					}},
 				}},
 			}},
 		}}},
@@ -3583,16 +3590,20 @@ func TestConnectivityReconcileKeepsGatewayClosedUntilAPIAuthRollout(t *testing.T
 	if err := ctx.GetClient().Get(ctx, client.ObjectKeyFromObject(delegated), delegated); err != nil {
 		t.Fatalf("get updated delegated Connectivity: %v", err)
 	}
-	caRef, _, err := unstructured.NestedStringMap(delegated.Object, "spec", connectivityAdminCAField)
-	if err != nil || !reflect.DeepEqual(caRef, map[string]string{"name": connectivityAdminCA, "key": connectivityAdminCAKey}) {
-		t.Fatalf("delegated Admin CA reference = %v, %v", caRef, err)
+	caRef, _, err := unstructured.NestedStringMap(delegated.Object, "spec", "tls", connectivityTLSCARefField)
+	if err != nil || !strings.HasPrefix(caRef["name"], connectivityCASecretPrefix) || caRef["key"] != connectivityAdminCAKey {
+		t.Fatalf("delegated TLS CA reference = %v, %v", caRef, err)
 	}
-	caProjection := &corev1.ConfigMap{}
-	if err := ctx.GetClient().Get(ctx, client.ObjectKey{Namespace: stack.Name, Name: connectivityAdminCA}, caProjection); err != nil {
+	servingRef, _, err := unstructured.NestedString(delegated.Object, "spec", "tls", "serverSecretRef", "name")
+	if err != nil || servingRef != "serving-tls" {
+		t.Fatalf("delegated TLS serving Secret reference = %q, %v", servingRef, err)
+	}
+	caProjection := &corev1.Secret{}
+	if err := ctx.GetClient().Get(ctx, client.ObjectKey{Namespace: stack.Name, Name: caRef["name"]}, caProjection); err != nil {
 		t.Fatal(err)
 	}
 	if ref := metav1.GetControllerOf(caProjection); ref == nil || !reflect.DeepEqual(ref, metav1.GetControllerOf(delegated)) {
-		t.Fatalf("CA ConfigMap and delegated Connectivity have different owners: %v, %v", ref, metav1.GetControllerOf(delegated))
+		t.Fatalf("CA Secret and delegated Connectivity have different owners: %v, %v", ref, metav1.GetControllerOf(delegated))
 	}
 	for _, field := range []string{"image", "imagePullSecrets"} {
 		if _, found, err := unstructured.NestedFieldNoCopy(delegated.Object, "spec", "api", field); found || err != nil {

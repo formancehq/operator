@@ -29,7 +29,7 @@ The Operator provisions the delegated resource bound to the stack ledger, and ex
 The tenant API uses the Core image and pull secrets. Use a Connectivity
 Operator that renders Admin, worker and HTTP roles in one Core Deployment.
 
-## Admin TLS
+## Connectivity TLS
 
 The Stack Operator reconciles a namespaced cert-manager issuer, CA and Admin
 serving certificate for each Connectivity installation. cert-manager writes the
@@ -38,20 +38,22 @@ namespace. The certificate covers `connectivity-admin.<stack>.svc.cluster.local`
 Set the delegated Connectivity Operator's `adminTLSSecret` registration input
 to `connectivity-admin-tls` so Core mounts the serving Secret.
 
-Once the serving certificate verifies against the stack CA, the Stack Operator
-publishes the public CA certificate in the same-namespace
-`connectivity-admin-ca` ConfigMap under `ca.crt`. It owns this ConfigMap and
-the delegated Connectivity resource through the same Stack Connectivity
-controller reference. The delegated `spec.adminTLSCARef` tells the Connectivity
-Operator where to find the CA for Admin RPCs. The CA signing key stays in the
-cert-manager CA Secret.
+Once the Admin serving certificate verifies against the stack CA, the Stack
+Operator publishes the public CA as `ca.crt` in a same-namespace, immutable
+`connectivity-ca-<digest>` Opaque Secret. This Secret and the delegated
+Connectivity resource have the same Stack Connectivity controller owner.
+The delegated `spec.tls.caSecretRef` references the CA for Admin RPCs and
+Core-to-connector TLS. Connector serving certificates can use the namespaced
+`connectivity-admin` Issuer with their own Service DNS names. The CA signing key
+stays in the issuer's TLS Secret. Earlier public CA Secret versions remain
+available until the Stack Connectivity owner is deleted.
 
-Install the delegated Connectivity CRD with `spec.adminTLSCARef` and roll out
+Install the delegated Connectivity CRD with `spec.tls.caSecretRef` and roll out
 an operator that consumes it before deploying this Stack Operator. The Stack
 Operator keeps the tenant route closed while the CRD or verified CA projection
-is unavailable. Remove any global Admin trust bundle after the delegated
-reference is reconciled and Admin requests succeed. PostgreSQL binding and
-Connector TLS inputs are provisioned separately.
+is unavailable. Before removing the global Admin trust bundle, verify an
+authenticated Admin request and a Core-to-connector TLS connection with the
+delegated reference. Ledger TLS and PostgreSQL binding are provisioned separately.
 
 ## PostgreSQL storage (optional)
 
