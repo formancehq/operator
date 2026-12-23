@@ -73,12 +73,22 @@ func resolveConnectivityStorage(ctx Context, stack *v1beta1.Stack, connectivity 
 		return desired, "", resourcereferences.Delete(ctx, connectivity, connectivityServiceAccountReference)
 	}
 
-	serviceAccount, err := connectivityServiceAccount(ctx, stack.Name)
+	databaseServiceAccount, err := settings.GetAWSServiceAccount(ctx, stack.Name)
+	if err != nil {
+		return desired, "", err
+	}
+	serviceAccount, err := settings.GetStringOrEmpty(ctx, stack.Name, "modules", "connectivity", "service-account")
 	if err != nil {
 		return desired, "", err
 	}
 
-	missing, err := missingConnectivityCRDFields(ctx, requiredConnectivityStorageFields(uri, serviceAccount))
+	if serviceAccount == "" {
+		serviceAccount = databaseServiceAccount
+	}
+	// Match the Database provisioner's authentication mode even when Core
+	// uses a separate ServiceAccount to read the Kubernetes catalogue.
+	iam := databaseServiceAccount != ""
+	missing, err := missingConnectivityCRDFields(ctx, requiredConnectivityStorageFields(uri, serviceAccount != "", iam))
 	if err != nil {
 		return desired, "", err
 	}
@@ -117,7 +127,7 @@ func resolveConnectivityStorage(ctx Context, stack *v1beta1.Stack, connectivity 
 		return desired, "waiting for the connectivity database to be ready", nil
 	}
 
-	postgresql, err := connectivityPostgresSpec(ctx, stack.Name, database, serviceAccount != "")
+	postgresql, err := connectivityPostgresSpec(ctx, stack.Name, database, iam)
 	if err != nil {
 		return desired, "", err
 	}
@@ -127,26 +137,14 @@ func resolveConnectivityStorage(ctx Context, stack *v1beta1.Stack, connectivity 
 	}, "", nil
 }
 
-// connectivityServiceAccount returns the ServiceAccount Connectivity Core runs
-// with: modules.connectivity.service-account when set, else the stack-wide
-// aws.service-account used by the other modules.
-func connectivityServiceAccount(ctx Context, stackName string) (string, error) {
-	serviceAccount, err := settings.GetStringOrEmpty(ctx, stackName, "modules", "connectivity", "service-account")
-	if err != nil || serviceAccount != "" {
-		return serviceAccount, err
-	}
-	return settings.GetAWSServiceAccount(ctx, stackName)
-}
-
-// requiredConnectivityStorageFields lists the delegated CRD fields, relative to
-// spec, that the desired configuration writes.
-func requiredConnectivityStorageFields(uri *v1beta1.URI, serviceAccount string) [][]string {
+// requiredConnectivityStorageFields lists the fields the delegated CRD must support.
+func requiredConnectivityStorageFields(uri *v1beta1.URI, hasServiceAccount, iam bool) [][]string {
 	fields := [][]string{{"storage", "postgresql"}}
-	if serviceAccount != "" {
-		return append(fields,
-			[]string{"serviceAccountName"},
-			[]string{"storage", "postgresql", "aws", "iam"},
-		)
+	if hasServiceAccount {
+		fields = append(fields, []string{"serviceAccountName"})
+	}
+	if iam {
+		return append(fields, []string{"storage", "postgresql", "aws", "iam"})
 	}
 	if _, hasPassword := uri.User.Password(); hasPassword && uri.Query().Get("secret") == "" {
 		fields = append(fields, []string{"storage", "postgresql", "auth", "password"})

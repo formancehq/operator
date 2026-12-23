@@ -279,6 +279,28 @@ func TestConnectivityStorageModuleServiceAccountOverridesStack(t *testing.T) {
 	}
 }
 
+func TestConnectivityStorageCatalogueAccountPreservesPasswordAuthentication(t *testing.T) {
+	uri := "postgresql://db.example:5432?secret=postgres-credentials"
+	_, _, delegated, err := reconcileDelegated(t, connectivityCRD(true),
+		settings.New("pg", "postgres.connectivity.uri", uri, "stack0"),
+		settings.New("sa", "modules.connectivity.service-account", "catalogue-reader", "stack0"),
+		readyServiceAccountReference("catalogue-reader"),
+		readyConnectivityDatabase(t, uri),
+	)
+	if delegated == nil {
+		t.Fatalf("delegated Connectivity was not written: %v", err)
+	}
+	if got, _, _ := unstructured.NestedString(delegated.Object, "spec", "serviceAccountName"); got != "catalogue-reader" {
+		t.Fatalf("spec.serviceAccountName = %q, want catalogue-reader", got)
+	}
+	if _, found, _ := unstructured.NestedFieldNoCopy(delegated.Object, "spec", "storage", "postgresql", "aws"); found {
+		t.Fatal("catalogue access must preserve password authentication")
+	}
+	if got, _, _ := unstructured.NestedString(delegated.Object, "spec", "storage", "postgresql", "auth", "passwordSecretKeyRef", "name"); got != "postgres-credentials" {
+		t.Fatalf("password Secret = %q, want postgres-credentials", got)
+	}
+}
+
 func TestConnectivityStorageWaitsForServiceAccountCopy(t *testing.T) {
 	uri := "postgresql://iam_user@db.example:5432"
 	ctx, connectivity, storage, err := reconcileStorage(t, connectivityCRD(true),

@@ -77,7 +77,7 @@ When the Setting resolves, the Operator:
 
 Connectivity Core passes Secret values to PostgreSQL as is, so a `?secret=` Secret must hold the raw username and password, as with `secretCredentialsEncoding=raw`. URL-encoded values are not decoded. An inline password is stored in plain text in the delegated resource; use `?secret=` to keep it in a Secret.
 
-The Core ServiceAccount is the `modules.connectivity.service-account` Setting when it resolves, otherwise `aws.service-account`. The Operator references it by name in `spec.serviceAccountName` and creates or annotates nothing: the ServiceAccount must exist with the stack label, like for the other modules, and carry its IAM role annotation. Either key enables `aws.iam`. Both keys apply only with PostgreSQL storage.
+The Core ServiceAccount is the `modules.connectivity.service-account` Setting when it resolves, otherwise `aws.service-account`. The Operator projects its name to `spec.serviceAccountName`. Supply the ServiceAccount with the stack label and grant it catalogue read access separately. The optional `aws.service-account` Setting enables PostgreSQL IAM for both the provisioner and Core. In IAM mode the Core ServiceAccount must carry the IAM role annotation. A module-specific ServiceAccount on a password-authenticated stack preserves password authentication. Both keys apply only with PostgreSQL storage.
 
 The Operator does not run a migration Job and does not set `autoUpgrade`: Core migrates its schema itself by default. `Database` deletion and the `clear-database` Setting behave as for the other modules. Removing the Setting removes `spec.storage` and `spec.serviceAccountName` from the delegated resource but keeps the `Database`.
 
