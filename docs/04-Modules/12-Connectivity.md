@@ -34,15 +34,24 @@ Operator that renders Admin, worker and HTTP roles in one Core Deployment.
 The Stack Operator reconciles a namespaced cert-manager issuer, CA and Admin
 serving certificate for each Connectivity installation. cert-manager writes the
 serving key and certificate to the `connectivity-admin-tls` Secret in the stack
-namespace. The serving certificate covers
-`connectivity-admin.<stack>.svc.cluster.local`. The Stack Operator keeps the
-tenant route closed until issuance succeeds.
-
+namespace. The certificate covers `connectivity-admin.<stack>.svc.cluster.local`.
 Set the delegated Connectivity Operator's `adminTLSSecret` registration input
-to `connectivity-admin-tls` and supply the public CA in its configured Admin
-trust bundle. Keep the CA signing key in the CA Secret and mount only the
-serving Secret in Core. PostgreSQL binding and Connector TLS inputs are
-provisioned separately.
+to `connectivity-admin-tls` so Core mounts the serving Secret.
+
+Once the serving certificate verifies against the stack CA, the Stack Operator
+publishes the public CA certificate in the same-namespace
+`connectivity-admin-ca` ConfigMap under `ca.crt`. It owns this ConfigMap and
+the delegated Connectivity resource through the same Stack Connectivity
+controller reference. The delegated `spec.adminTLSCARef` tells the Connectivity
+Operator where to find the CA for Admin RPCs. The CA signing key stays in the
+cert-manager CA Secret.
+
+Install the delegated Connectivity CRD with `spec.adminTLSCARef` and roll out
+an operator that consumes it before deploying this Stack Operator. The Stack
+Operator keeps the tenant route closed while the CRD or verified CA projection
+is unavailable. Remove any global Admin trust bundle after the delegated
+reference is reconciled and Admin requests succeed. PostgreSQL binding and
+Connector TLS inputs are provisioned separately.
 
 ## PostgreSQL storage (optional)
 

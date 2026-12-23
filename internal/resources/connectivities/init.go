@@ -339,6 +339,15 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
 	}
 
+	caRefSupported := false
+	if tlsReady {
+		caRefSupported, err = connectivityAdminCARefSupported(ctx)
+		if err != nil {
+			setCondition(connectivity, metav1.ConditionFalse, "AdminTLSReconcileFailed", err.Error())
+			return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
+		}
+	}
+
 	object := &unstructured.Unstructured{}
 	object.SetGroupVersionKind(connectivityGVK)
 	object.SetNamespace(stack.Name)
@@ -375,6 +384,14 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		}
 		if err := applyConnectivityStorage(object, storage); err != nil {
 			return err
+		}
+		if caRefSupported {
+			if err := unstructured.SetNestedMap(object.Object, map[string]any{
+				"name": connectivityAdminCA,
+				"key":  connectivityAdminCAKey,
+			}, "spec", connectivityAdminCAField); err != nil {
+				return err
+			}
 		}
 		// Keep key ID and signing seed on the same Ledger-distributed Secret.
 		// Replacing the auth map removes inline and bundle fields from older
@@ -424,8 +441,11 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
 	}
 
-	if !tlsReady {
-		message := "waiting for cert-manager to issue the Connectivity Admin TLS Secret"
+	if !tlsReady || !caRefSupported {
+		message := "waiting for cert-manager to issue the Connectivity Admin TLS certificate and CA"
+		if tlsReady {
+			message = "waiting for the delegated Connectivity CRD to support spec.adminTLSCARef"
+		}
 		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSPending", message)
 		pending := NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
 		return pendingAfterGatewayRevocation(ctx, connectivity, pending, nil)
@@ -1339,9 +1359,13 @@ func mapLedgerCredentialsToConnectivity(ctx Context, object client.Object) []rec
 	if !ok {
 		return nil
 	}
+	return mapConnectivityForStack(ctx, stack)
+}
+
+func mapConnectivityForStack(ctx Context, stack string) []reconcile.Request {
 	list := &v1beta1.ConnectivityList{}
 	if err := ctx.GetClient().List(ctx, list, client.MatchingFields{"stack": stack}); err != nil {
-		log.FromContext(ctx).Error(err, "listing Connectivity for ledger Credentials watch", "stack", stack)
+		log.FromContext(ctx).Error(err, "list Connectivity for dependency watch", "stack", stack)
 		return nil
 	}
 	items := make([]*v1beta1.Connectivity, len(list.Items))
@@ -1364,14 +1388,28 @@ func connectivityStackFromCredentials(object client.Object) (string, bool) {
 	return stack, true
 }
 
+func withConnectivityAdminTLSSecretWatch() ReconcilerOption[*v1beta1.Connectivity] {
+	return WithRaw[*v1beta1.Connectivity](func(ctx Context, b *builder.Builder) error {
+		b.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, object client.Object) []reconcile.Request {
+			if object.GetName() != connectivityAdminCA && object.GetName() != connectivityAdminTLSSecret {
+				return nil
+			}
+			return mapConnectivityForStack(ctx, object.GetNamespace())
+		}), builder.OnlyMetadata)
+		return nil
+	})
+}
+
 func connectivityReconcilerOptions() []ReconcilerOption[*v1beta1.Connectivity] {
 	return []ReconcilerOption[*v1beta1.Connectivity]{
 		WithFinalizer[*v1beta1.Connectivity]("delete-ledger-credentials", deleteLedgerCredentials),
 		WithOwn[*v1beta1.Connectivity](&v1beta1.GatewayHTTPAPI{}),
 		WithOwn[*v1beta1.Connectivity](&v1beta1.Database{}),
 		WithOwn[*v1beta1.Connectivity](&v1beta1.ResourceReference{}),
+		WithOwn[*v1beta1.Connectivity](&corev1.ConfigMap{}),
 		withConnectivityClusterWatch(),
 		withLedgerCredentialsWatch(),
+		withConnectivityAdminTLSSecretWatch(),
 		WithWatchSettings[*v1beta1.Connectivity](),
 		WithUnsatisfiedRequirementsHandler(handleUnsatisfiedLedgerRequirement),
 		WithWatchDependency[*v1beta1.Connectivity](&v1beta1.Auth{}),

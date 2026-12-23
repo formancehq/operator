@@ -250,6 +250,9 @@ func newCredsTestContext(t *testing.T, objs ...client.Object) credsTestContext {
 	if err := v1beta1.AddToScheme(s); err != nil {
 		t.Fatalf("add v1beta1 to scheme: %v", err)
 	}
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatalf("add core v1 to scheme: %v", err)
+	}
 	// Register the cluster-scoped ledger Credentials GVK so the fake client can
 	// track it as an unstructured object.
 	s.AddKnownTypeWithName(ledgerCredentialsGVK, &unstructured.Unstructured{})
@@ -3544,12 +3547,52 @@ func TestConnectivityReconcileKeepsGatewayClosedUntilAPIAuthRollout(t *testing.T
 	}
 	markConnectivityAdminCertificateReady(t, ctx, cert)
 	createConnectivityAdminTLSSecret(t, ctx, stack.Name)
+	if err := Reconcile(ctx, stack, connectivity, "v1.0.0"); !core.IsApplicationError(err) {
+		t.Fatalf("Reconcile() without the updated CRD returned %v, want pending", err)
+	}
+	if gatewayHTTPAPIExists(t, ctx, stack.Name) {
+		t.Fatal("GatewayHTTPAPI was exposed before the Admin CA reference was supported")
+	}
+	if err := ctx.GetClient().Get(ctx, client.ObjectKeyFromObject(delegated), delegated); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := unstructured.NestedMap(delegated.Object, "spec", connectivityAdminCAField); err != nil || found {
+		t.Fatalf("Admin CA reference written against the old CRD (found=%v, error=%v)", found, err)
+	}
+	crd := &apiextensionsv1.CustomResourceDefinition{
+		ObjectMeta: metav1.ObjectMeta{Name: "connectivities." + connectivityGVK.Group},
+		Spec: apiextensionsv1.CustomResourceDefinitionSpec{Versions: []apiextensionsv1.CustomResourceDefinitionVersion{{
+			Name: connectivityGVK.Version, Served: true,
+			Schema: &apiextensionsv1.CustomResourceValidation{OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
+				Properties: map[string]apiextensionsv1.JSONSchemaProps{"spec": {
+					Properties: map[string]apiextensionsv1.JSONSchemaProps{connectivityAdminCAField: {Type: "object"}},
+				}},
+			}},
+		}}},
+	}
+	if err := ctx.GetClient().Create(ctx, crd); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, stack, connectivity, "v1.0.0"); !core.IsApplicationError(err) {
+		t.Fatalf("Reconcile() after projecting Admin CA reference returned %v, want pending", err)
+	}
 	if err := Reconcile(ctx, stack, connectivity, "v1.0.0"); err != nil {
 		t.Fatalf("Reconcile() with a converged unauthenticated API returned %v", err)
 	}
 
 	if err := ctx.GetClient().Get(ctx, client.ObjectKeyFromObject(delegated), delegated); err != nil {
 		t.Fatalf("get updated delegated Connectivity: %v", err)
+	}
+	caRef, _, err := unstructured.NestedStringMap(delegated.Object, "spec", connectivityAdminCAField)
+	if err != nil || !reflect.DeepEqual(caRef, map[string]string{"name": connectivityAdminCA, "key": connectivityAdminCAKey}) {
+		t.Fatalf("delegated Admin CA reference = %v, %v", caRef, err)
+	}
+	caProjection := &corev1.ConfigMap{}
+	if err := ctx.GetClient().Get(ctx, client.ObjectKey{Namespace: stack.Name, Name: connectivityAdminCA}, caProjection); err != nil {
+		t.Fatal(err)
+	}
+	if ref := metav1.GetControllerOf(caProjection); ref == nil || !reflect.DeepEqual(ref, metav1.GetControllerOf(delegated)) {
+		t.Fatalf("CA ConfigMap and delegated Connectivity have different owners: %v, %v", ref, metav1.GetControllerOf(delegated))
 	}
 	for _, field := range []string{"image", "imagePullSecrets"} {
 		if _, found, err := unstructured.NestedFieldNoCopy(delegated.Object, "spec", "api", field); found || err != nil {
