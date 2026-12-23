@@ -29,6 +29,21 @@ The Operator provisions the delegated resource bound to the stack ledger, and ex
 The tenant API uses the Core image and pull secrets. Use a Connectivity
 Operator that renders Admin, worker and HTTP roles in one Core Deployment.
 
+## Admin TLS
+
+The Stack Operator reconciles a namespaced cert-manager issuer, CA and Admin
+serving certificate for each Connectivity installation. cert-manager writes the
+serving key and certificate to the `connectivity-admin-tls` Secret in the stack
+namespace. The serving certificate covers
+`connectivity-admin.<stack>.svc.cluster.local`. The Stack Operator keeps the
+tenant route closed until issuance succeeds.
+
+Set the delegated Connectivity Operator's `adminTLSSecret` registration input
+to `connectivity-admin-tls` and supply the public CA in its configured Admin
+trust bundle. Keep the CA signing key in the CA Secret and mount only the
+serving Secret in Core. PostgreSQL binding and Connector TLS inputs are
+provisioned separately.
+
 ## PostgreSQL storage (optional)
 
 Connectivity Core uses PostgreSQL storage only when the stack resolves a `postgres.connectivity.uri` Setting. The `postgres.*.uri` wildcard also matches. Without such a Setting, the Operator creates no `Database` and leaves `spec.storage` and `spec.serviceAccountName` unset on the delegated resource.
