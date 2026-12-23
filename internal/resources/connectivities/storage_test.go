@@ -24,9 +24,14 @@ func connectivityCRD(withStorage bool) *apiextensionsv1.CustomResourceDefinition
 		return apiextensionsv1.JSONSchemaProps{Type: "object", Properties: properties}
 	}
 	str := apiextensionsv1.JSONSchemaProps{Type: "string"}
-	spec := object(map[string]apiextensionsv1.JSONSchemaProps{"ledgerAddress": str})
+	spec := object(map[string]apiextensionsv1.JSONSchemaProps{
+		"ledgerAddress": str,
+		"serviceAccount": object(map[string]apiextensionsv1.JSONSchemaProps{
+			"name":        str,
+			"annotations": {Type: "object", AdditionalProperties: &apiextensionsv1.JSONSchemaPropsOrBool{Schema: &str}},
+		}),
+	})
 	if withStorage {
-		spec.Properties["serviceAccountName"] = str
 		spec.Properties["storage"] = object(map[string]apiextensionsv1.JSONSchemaProps{
 			"postgresql": object(map[string]apiextensionsv1.JSONSchemaProps{
 				"host": str,
@@ -50,17 +55,6 @@ func connectivityCRD(withStorage bool) *apiextensionsv1.CustomResourceDefinition
 			}},
 		},
 	}
-}
-
-// readyServiceAccountReference is the ResourceReference the resourcereferences
-// reconciler marks ready once the ServiceAccount is copied to stack0.
-func readyServiceAccountReference(name string) *v1beta1.ResourceReference {
-	reference := &v1beta1.ResourceReference{}
-	reference.Name = "stack0-" + connectivityServiceAccountReference
-	reference.Spec.Stack = "stack0"
-	reference.Spec.Name = name
-	reference.Status.Ready = true
-	return reference
 }
 
 // readyConnectivityDatabase returns the Database the databases reconciler
@@ -224,74 +218,18 @@ func TestConnectivityStorageKeepsDecodedInlineCredentials(t *testing.T) {
 	}
 }
 
-func TestConnectivityStorageUsesIAMWithStackServiceAccount(t *testing.T) {
-	uri := "postgresql://iam_user@db.example:5432"
-	ctx, _, delegated, err := reconcileDelegated(t, connectivityCRD(true),
-		settings.New("pg", "postgres.connectivity.uri", uri, "stack0"),
-		settings.New("aws", "aws.service-account", "aws-role", "stack0"),
-		readyServiceAccountReference("aws-role"),
-		readyConnectivityDatabase(t, uri),
-	)
-	if delegated == nil {
-		t.Fatalf("delegated Connectivity was not written: %v", err)
-	}
-
-	storage, _, _ := unstructured.NestedMap(delegated.Object, "spec", "storage")
-	want := map[string]any{"postgresql": map[string]any{
-		"host":     "db.example",
-		"port":     int64(5432),
-		"database": "stack0-connectivity",
-		"aws":      map[string]any{"iam": true},
-		"auth":     map[string]any{"username": "iam_user"},
-	}}
-	if !reflect.DeepEqual(storage, want) {
-		t.Fatalf("spec.storage = %#v, want %#v", storage, want)
-	}
-	if got, _, _ := unstructured.NestedString(delegated.Object, "spec", "serviceAccountName"); got != "aws-role" {
-		t.Fatalf("spec.serviceAccountName = %q, want aws-role", got)
-	}
-	reference := &v1beta1.ResourceReference{}
-	if err := ctx.GetClient().Get(ctx, client.ObjectKey{Name: "stack0-" + connectivityServiceAccountReference}, reference); err != nil {
-		t.Fatalf("get ServiceAccount ResourceReference: %v", err)
-	}
-	if reference.Spec.Name != "aws-role" || reference.Spec.GroupVersionKind == nil || reference.Spec.GroupVersionKind.Kind != "ServiceAccount" {
-		t.Fatalf("ResourceReference spec = %#v, want the aws-role ServiceAccount", reference.Spec)
-	}
-}
-
-func TestConnectivityStorageModuleServiceAccountOverridesStack(t *testing.T) {
-	uri := "postgresql://iam_user@db.example:5432"
-	_, _, delegated, err := reconcileDelegated(t, connectivityCRD(true),
-		settings.New("pg", "postgres.connectivity.uri", uri, "stack0"),
-		settings.New("aws", "aws.service-account", "aws-role", "stack0"),
-		settings.New("sa", "modules.connectivity.service-account", "connectivity-role", "stack0"),
-		readyServiceAccountReference("connectivity-role"),
-		readyConnectivityDatabase(t, uri),
-	)
-	if delegated == nil {
-		t.Fatalf("delegated Connectivity was not written: %v", err)
-	}
-	if got, _, _ := unstructured.NestedString(delegated.Object, "spec", "serviceAccountName"); got != "connectivity-role" {
-		t.Fatalf("spec.serviceAccountName = %q, want the module override", got)
-	}
-	if iam, _, _ := unstructured.NestedBool(delegated.Object, "spec", "storage", "postgresql", "aws", "iam"); !iam {
-		t.Fatal("spec.storage.postgresql.aws.iam must be true with a module ServiceAccount")
-	}
-}
-
 func TestConnectivityStorageCatalogueAccountPreservesPasswordAuthentication(t *testing.T) {
 	uri := "postgresql://db.example:5432?secret=postgres-credentials"
 	_, _, delegated, err := reconcileDelegated(t, connectivityCRD(true),
 		settings.New("pg", "postgres.connectivity.uri", uri, "stack0"),
-		settings.New("sa", "modules.connectivity.service-account", "catalogue-reader", "stack0"),
-		readyServiceAccountReference("catalogue-reader"),
+		settings.New("sa", "modules.connectivity.service-account-annotations", "formance.com/example=enabled", "stack0"),
 		readyConnectivityDatabase(t, uri),
 	)
 	if delegated == nil {
 		t.Fatalf("delegated Connectivity was not written: %v", err)
 	}
-	if got, _, _ := unstructured.NestedString(delegated.Object, "spec", "serviceAccountName"); got != "catalogue-reader" {
-		t.Fatalf("spec.serviceAccountName = %q, want catalogue-reader", got)
+	if got, _, _ := unstructured.NestedStringMap(delegated.Object, "spec", "serviceAccount", "annotations"); got["formance.com/example"] != "enabled" {
+		t.Fatalf("spec.serviceAccount.annotations = %v", got)
 	}
 	if _, found, _ := unstructured.NestedFieldNoCopy(delegated.Object, "spec", "storage", "postgresql", "aws"); found {
 		t.Fatal("catalogue access must preserve password authentication")
@@ -301,20 +239,86 @@ func TestConnectivityStorageCatalogueAccountPreservesPasswordAuthentication(t *t
 	}
 }
 
-func TestConnectivityStorageWaitsForServiceAccountCopy(t *testing.T) {
+func TestConnectivityCoreServiceAccountAnnotations(t *testing.T) {
+	const annotationSetting = "modules.connectivity.service-account-annotations"
+	const roleAnnotation = "eks.amazonaws.com/role-arn"
+	const role = "arn:aws:iam::123456789012:role/connectivity"
+	annotations := settings.New("annotations", annotationSetting, roleAnnotation+"="+role+",formance.com/example=enabled", "stack0")
+
+	t.Run("without PostgreSQL", func(t *testing.T) {
+		ctx, _, delegated, err := reconcileDelegated(t, connectivityCRD(false), annotations.DeepCopy())
+		if delegated == nil {
+			t.Fatalf("delegated Connectivity was not written: %v", err)
+		}
+		got, _, err := unstructured.NestedStringMap(delegated.Object, "spec", "serviceAccount", "annotations")
+		want := map[string]string{roleAnnotation: role, "formance.com/example": "enabled"}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("managed ServiceAccount annotations = %v, %v; want %v", got, err, want)
+		}
+		if connectivityDatabaseExists(t, ctx) {
+			t.Fatal("account configuration created a Database without PostgreSQL")
+		}
+	})
+
+	t.Run("preserves Database IAM and uses the managed Core account", func(t *testing.T) {
+		uri := "postgresql://iam_user@db.example:5432"
+		ctx, _, delegated, err := reconcileDelegated(t, connectivityCRD(true), annotations.DeepCopy(),
+			settings.New("pg", "postgres.connectivity.uri", uri, "stack0"),
+			settings.New("aws", "aws.service-account", "aws-role", "stack0"),
+			readyConnectivityDatabase(t, uri),
+		)
+		if delegated == nil {
+			t.Fatalf("delegated Connectivity was not written: %v", err)
+		}
+		iam, _, err := unstructured.NestedBool(delegated.Object, "spec", "storage", "postgresql", "aws", "iam")
+		if err != nil || !iam {
+			t.Fatalf("Database IAM mode = %v, %v; want true", iam, err)
+		}
+		got, _, err := unstructured.NestedStringMap(delegated.Object, "spec", "serviceAccount", "annotations")
+		if err != nil || got[roleAnnotation] != role {
+			t.Fatalf("managed ServiceAccount annotations = %v, %v", got, err)
+		}
+		if _, found, err := unstructured.NestedString(delegated.Object, "spec", "serviceAccount", "name"); err != nil || found {
+			t.Fatalf("managed Core must omit account name (found=%v, error=%v)", found, err)
+		}
+		if err := ctx.GetClient().Get(ctx, client.ObjectKey{Name: "stack0-" + connectivityServiceAccountReference}, &v1beta1.ResourceReference{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("managed Core account must not request the AWS account copy: %v", err)
+		}
+	})
+
+}
+
+func TestConnectivityCoreServiceAccountWaitsForAnnotationsSupport(t *testing.T) {
+	crd := connectivityCRD(false)
+	spec := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
+	delete(spec.Properties["serviceAccount"].Properties, "annotations")
+
+	_, connectivity, delegated, err := reconcileDelegated(t, crd,
+		settings.New("sa", "modules.connectivity.service-account-annotations", "formance.com/example=enabled", "stack0"),
+	)
+	if delegated != nil || !core.IsApplicationError(err) {
+		t.Fatalf("Reconcile() = %v; want pending without writing the delegate", err)
+	}
+	condition := connectivity.GetConditions().Get(connectivityReadyCondition)
+	if condition == nil || !strings.Contains(condition.Message, "upgrade the delegated Connectivity CRD to support spec.serviceAccount.annotations") {
+		t.Fatalf("ready condition = %#v, want the missing nested field", condition)
+	}
+}
+
+func TestConnectivityStorageWaitsForIAMRoleAnnotation(t *testing.T) {
 	uri := "postgresql://iam_user@db.example:5432"
 	ctx, connectivity, storage, err := reconcileStorage(t, connectivityCRD(true),
 		settings.New("pg", "postgres.connectivity.uri", uri, "stack0"),
-		settings.New("sa", "modules.connectivity.service-account", "connectivity-role", "stack0"),
+		settings.New("aws", "aws.service-account", "aws-role", "stack0"),
 	)
 	if !core.IsApplicationError(err) {
-		t.Fatalf("Reconcile() returned %v, want pending until the ServiceAccount is copied", err)
+		t.Fatalf("Reconcile() returned %v, want pending until the IAM role is configured", err)
 	}
 	if storage != nil {
-		t.Fatalf("spec.storage = %#v, want unset before the ServiceAccount is available", storage)
+		t.Fatalf("spec.storage = %#v, want unset before the IAM role is configured", storage)
 	}
 	if connectivityDatabaseExists(t, ctx) {
-		t.Fatal("the Database must wait for the ServiceAccount copy")
+		t.Fatal("the Database must wait for the IAM role configuration")
 	}
 	if condition := connectivity.GetConditions().Get(connectivityReadyCondition); condition == nil || condition.Reason != "StoragePending" {
 		t.Fatalf("ready condition = %#v, want StoragePending", condition)
@@ -341,7 +345,7 @@ func TestConnectivityStorageRejectsIAMWithoutInlineUsername(t *testing.T) {
 	_, connectivity, storage, err := reconcileStorage(t, connectivityCRD(true),
 		settings.New("pg", "postgres.connectivity.uri", uri, "stack0"),
 		settings.New("aws", "aws.service-account", "aws-role", "stack0"),
-		readyServiceAccountReference("aws-role"),
+		settings.New("sa", "modules.connectivity.service-account-annotations", "eks.amazonaws.com/role-arn=arn:aws:iam::123456789012:role/connectivity", "stack0"),
 		readyConnectivityDatabase(t, uri),
 	)
 	if err == nil || !strings.Contains(err.Error(), "inline username") {
@@ -379,16 +383,16 @@ func TestConnectivityStorageMapsConnectionPool(t *testing.T) {
 	}
 }
 
-func TestApplyConnectivityStorageKeepsDefaultedAutoUpgrade(t *testing.T) {
+func TestApplyConnectivityRuntimeConfigKeepsDefaultedAutoUpgrade(t *testing.T) {
 	object := newDelegatedConnectivity("stack0")
 	if err := unstructured.SetNestedField(object.Object, true, "spec", "storage", "postgresql", "autoUpgrade"); err != nil {
 		t.Fatal(err)
 	}
-	desired := connectivityStorageSpec{
-		storage:            map[string]any{"postgresql": map[string]any{"host": "db.example"}},
-		serviceAccountName: "aws-role",
+	desired := connectivityRuntimeConfig{
+		storage:     map[string]any{"postgresql": map[string]any{"host": "db.example"}},
+		annotations: map[string]string{"formance.com/example": "enabled"},
 	}
-	if err := applyConnectivityStorage(object, desired); err != nil {
+	if err := applyConnectivityRuntimeConfig(object, desired); err != nil {
 		t.Fatal(err)
 	}
 	got, _, _ := unstructured.NestedMap(object.Object, "spec", "storage")
@@ -397,15 +401,46 @@ func TestApplyConnectivityStorageKeepsDefaultedAutoUpgrade(t *testing.T) {
 		t.Fatalf("spec.storage = %#v, want %#v", got, want)
 	}
 	if _, found := desired.storage["postgresql"].(map[string]any)["autoUpgrade"]; found {
-		t.Fatal("applyConnectivityStorage mutated the desired map")
+		t.Fatal("applyConnectivityRuntimeConfig mutated the desired map")
 	}
 
-	if err := applyConnectivityStorage(object, connectivityStorageSpec{}); err != nil {
+	if err := applyConnectivityRuntimeConfig(object, connectivityRuntimeConfig{}); err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range [][]string{{"spec", "storage"}, {"spec", "serviceAccountName"}} {
+	for _, field := range [][]string{{"spec", "storage"}, {"spec", "serviceAccount"}, {"spec", "serviceAccountName"}} {
 		if _, found, _ := unstructured.NestedFieldNoCopy(object.Object, field...); found {
 			t.Fatalf("%v must be removed when PostgreSQL is not configured", field)
 		}
+	}
+}
+
+func TestApplyConnectivityServiceAccountReplacesOnlyOwnedFields(t *testing.T) {
+	object := newDelegatedConnectivity("stack0")
+	if err := unstructured.SetNestedField(object.Object, "legacy-name", "spec", "serviceAccountName"); err != nil {
+		t.Fatal(err)
+	}
+	if err := unstructured.SetNestedMap(object.Object, map[string]any{
+		"name": "old-external", "other": true,
+		"annotations": map[string]any{"old": "remove"},
+	}, "spec", "serviceAccount"); err != nil {
+		t.Fatal(err)
+	}
+	desired := connectivityRuntimeConfig{annotations: map[string]string{"new": "set"}}
+	if err := applyConnectivityRuntimeConfig(object, desired); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := unstructured.NestedMap(object.Object, "spec", "serviceAccount")
+	if err != nil || !reflect.DeepEqual(got, map[string]any{"other": true, "annotations": map[string]any{"new": "set"}}) {
+		t.Fatalf("serviceAccount after switch = %v, %v", got, err)
+	}
+	if _, found, err := unstructured.NestedFieldNoCopy(object.Object, "spec", "serviceAccountName"); err != nil || found {
+		t.Fatalf("legacy serviceAccountName still present (found=%v, error=%v)", found, err)
+	}
+	if err := applyConnectivityRuntimeConfig(object, connectivityRuntimeConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err = unstructured.NestedMap(object.Object, "spec", "serviceAccount")
+	if err != nil || !reflect.DeepEqual(got, map[string]any{"other": true}) {
+		t.Fatalf("serviceAccount after settings removal = %v, %v", got, err)
 	}
 }

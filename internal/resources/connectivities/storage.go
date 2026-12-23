@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,7 +28,7 @@ const (
 	// connectivityCRDName is the CustomResourceDefinition of connectivityGVK.
 	connectivityCRDName = "connectivities.connectivity.formance.com"
 	// connectivityServiceAccountReference names the ResourceReference that
-	// copies the Core ServiceAccount into the stack namespace.
+	// formerly copied the Core ServiceAccount into the stack namespace.
 	connectivityServiceAccountReference = "connectivity-service-account"
 	postgresUsernameKey                 = "username"
 	postgresPasswordKey                 = "password"
@@ -45,80 +44,62 @@ type connectivityConnectionPool struct {
 	MaxLifetime string `json:"max-lifetime,omitempty"`
 }
 
-// connectivityStorageSpec is the part of the delegated Connectivity spec owned
-// by the PostgreSQL integration.
-type connectivityStorageSpec struct {
-	// storage is spec.storage; nil removes it.
-	storage map[string]any
-	// serviceAccountName is spec.serviceAccountName; empty removes it.
-	serviceAccountName string
+// connectivityRuntimeConfig contains the delegated Core account and storage
+// settings managed by the Stack Operator.
+type connectivityRuntimeConfig struct {
+	storage     map[string]any
+	annotations map[string]string
 }
 
-// resolveConnectivityStorage returns the desired storage part of the delegated
-// Connectivity. It returns an empty spec, without creating a Database, when the
-// stack has no postgres.connectivity.uri setting (directly or through
-// postgres.*.uri) or when the installed connectivity CRD cannot carry the
-// required fields. pending is set while a dependency is not ready yet.
-func resolveConnectivityStorage(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connectivity) (desired connectivityStorageSpec, pending string, err error) {
+// resolveConnectivityRuntimeConfig keeps the Database provisioner's IAM mode
+// independent of the ServiceAccount selected for Core.
+func resolveConnectivityRuntimeConfig(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connectivity) (desired connectivityRuntimeConfig, pending string, err error) {
 	connectivity.GetConditions().Delete(v1beta1.ConditionTypeMatch(connectivityStorageCondition))
 
-	// Gate before databases.Create: the Database reconciler requires the URI
-	// setting and would otherwise fail forever for stacks that never asked for
-	// PostgreSQL.
+	desired.annotations, err = settings.GetMapOrEmpty(ctx, stack.Name, "modules", "connectivity", "service-account-annotations")
+	if err != nil {
+		return desired, "", fmt.Errorf("cannot resolve modules.connectivity.service-account-annotations (expected comma-separated annotation key=value pairs)")
+	}
+
 	uri, err := settings.GetURL(ctx, stack.Name, "postgres", "connectivity", "uri")
 	if err != nil {
 		return desired, "", err
 	}
-	if uri == nil {
-		return desired, "", resourcereferences.Delete(ctx, connectivity, connectivityServiceAccountReference)
-	}
-
-	databaseServiceAccount, err := settings.GetAWSServiceAccount(ctx, stack.Name)
-	if err != nil {
-		return desired, "", err
-	}
-	serviceAccount, err := settings.GetStringOrEmpty(ctx, stack.Name, "modules", "connectivity", "service-account")
-	if err != nil {
-		return desired, "", err
-	}
-
-	if serviceAccount == "" {
-		serviceAccount = databaseServiceAccount
-	}
-	// Match the Database provisioner's authentication mode even when Core
-	// uses a separate ServiceAccount to read the Kubernetes catalogue.
-	iam := databaseServiceAccount != ""
-	missing, err := missingConnectivityCRDFields(ctx, requiredConnectivityStorageFields(uri, serviceAccount != "", iam))
-	if err != nil {
-		return desired, "", err
-	}
-	if len(missing) > 0 {
-		message := fmt.Sprintf("postgres.connectivity.uri is set but the installed connectivity.formance.com Connectivity CRD has no %s; Connectivity runs without PostgreSQL storage", strings.Join(missing, ", "))
-		log.FromContext(ctx).Info(message)
-		// True keeps the module ready: an older connectivity operator must not
-		// block stacks that only inherit the setting from postgres.*.uri.
-		connectivity.GetConditions().AppendOrReplace(v1beta1.Condition{
-			Type:               connectivityStorageCondition,
-			Status:             metav1.ConditionTrue,
-			ObservedGeneration: connectivity.GetGeneration(),
-			LastTransitionTime: metav1.Now(),
-			Reason:             "StorageUnsupported",
-			Message:            message,
-		}, v1beta1.ConditionTypeMatch(connectivityStorageCondition))
-		return desired, "", resourcereferences.Delete(ctx, connectivity, connectivityServiceAccountReference)
-	}
-
-	if serviceAccount == "" {
-		if err := resourcereferences.Delete(ctx, connectivity, connectivityServiceAccountReference); err != nil {
+	iam := false
+	if uri != nil {
+		databaseServiceAccount, err := settings.GetAWSServiceAccount(ctx, stack.Name)
+		if err != nil {
 			return desired, "", err
 		}
-	} else if _, err := resourcereferences.Create(ctx, connectivity, connectivityServiceAccountReference, serviceAccount, &corev1.ServiceAccount{}); err != nil {
-		if IsApplicationError(err) {
-			return desired, fmt.Sprintf("waiting for the ServiceAccount %q to be available in the stack namespace", serviceAccount), nil
+		iam = databaseServiceAccount != ""
+		missing, err := missingConnectivityCRDFields(ctx, requiredConnectivityStorageFields(uri, iam))
+		if err != nil {
+			return desired, "", err
 		}
-		return desired, "", err
+		if len(missing) > 0 {
+			markConnectivityStorageUnsupported(ctx, connectivity, missing)
+			uri = nil
+		} else if iam && desired.annotations["eks.amazonaws.com/role-arn"] == "" {
+			return desired, "configure the eks.amazonaws.com/role-arn annotation in modules.connectivity.service-account-annotations for PostgreSQL IAM", nil
+		}
 	}
 
+	if len(desired.annotations) > 0 {
+		missing, err := missingConnectivityCRDFields(ctx, [][]string{{"serviceAccount", "annotations"}})
+		if err != nil {
+			return desired, "", err
+		}
+		if len(missing) > 0 {
+			return desired, fmt.Sprintf("upgrade the delegated Connectivity CRD to support %s before configuring the Core ServiceAccount", missing[0]), nil
+		}
+	}
+
+	if err := resourcereferences.Delete(ctx, connectivity, connectivityServiceAccountReference); err != nil {
+		return desired, "", err
+	}
+	if uri == nil {
+		return desired, "", nil
+	}
 	database, err := databases.Create(ctx, stack, connectivity)
 	if err != nil {
 		return desired, "", err
@@ -131,18 +112,27 @@ func resolveConnectivityStorage(ctx Context, stack *v1beta1.Stack, connectivity 
 	if err != nil {
 		return desired, "", err
 	}
-	return connectivityStorageSpec{
-		storage:            map[string]any{"postgresql": postgresql},
-		serviceAccountName: serviceAccount,
-	}, "", nil
+	desired.storage = map[string]any{"postgresql": postgresql}
+	return desired, "", nil
+}
+
+func markConnectivityStorageUnsupported(ctx Context, connectivity *v1beta1.Connectivity, missing []string) {
+	message := fmt.Sprintf("postgres.connectivity.uri is set but the installed connectivity.formance.com Connectivity CRD has no %s. Connectivity runs without PostgreSQL storage", strings.Join(missing, ", "))
+	log.FromContext(ctx).Info(message)
+	// True keeps the module ready for stacks that inherit postgres.*.uri.
+	connectivity.GetConditions().AppendOrReplace(v1beta1.Condition{
+		Type:               connectivityStorageCondition,
+		Status:             metav1.ConditionTrue,
+		ObservedGeneration: connectivity.GetGeneration(),
+		LastTransitionTime: metav1.Now(),
+		Reason:             "StorageUnsupported",
+		Message:            message,
+	}, v1beta1.ConditionTypeMatch(connectivityStorageCondition))
 }
 
 // requiredConnectivityStorageFields lists the fields the delegated CRD must support.
-func requiredConnectivityStorageFields(uri *v1beta1.URI, hasServiceAccount, iam bool) [][]string {
+func requiredConnectivityStorageFields(uri *v1beta1.URI, iam bool) [][]string {
 	fields := [][]string{{"storage", "postgresql"}}
-	if hasServiceAccount {
-		fields = append(fields, []string{"serviceAccountName"})
-	}
 	if iam {
 		return append(fields, []string{"storage", "postgresql", "aws", "iam"})
 	}
@@ -194,14 +184,10 @@ func schemaHasField(schema *apiextensionsv1.JSONSchemaProps, path []string) bool
 	return schema != nil
 }
 
-// applyConnectivityStorage writes the desired storage part of the delegated
-// spec, removing the fields it does not set. autoUpgrade is left to the
-// connectivity CRD default; an existing (defaulted) value is kept so replacing
-// the map does not report a change on every reconcile.
-func applyConnectivityStorage(object *unstructured.Unstructured, desired connectivityStorageSpec) error {
-	if desired.serviceAccountName == "" {
-		unstructured.RemoveNestedField(object.Object, "spec", "serviceAccountName")
-	} else if err := unstructured.SetNestedField(object.Object, desired.serviceAccountName, "spec", "serviceAccountName"); err != nil {
+// applyConnectivityRuntimeConfig writes the account and storage fields owned by
+// the Stack Operator. It preserves the CRD's defaulted autoUpgrade value.
+func applyConnectivityRuntimeConfig(object *unstructured.Unstructured, desired connectivityRuntimeConfig) error {
+	if err := applyConnectivityServiceAccount(object, desired); err != nil {
 		return err
 	}
 	if desired.storage == nil {
@@ -217,6 +203,29 @@ func applyConnectivityStorage(object *unstructured.Unstructured, desired connect
 		}
 	}
 	return unstructured.SetNestedMap(object.Object, storage, "spec", "storage")
+}
+
+func applyConnectivityServiceAccount(object *unstructured.Unstructured, desired connectivityRuntimeConfig) error {
+	account, _, err := unstructured.NestedMap(object.Object, "spec", "serviceAccount")
+	if err != nil {
+		return err
+	}
+	if account == nil {
+		account = map[string]any{}
+	}
+	delete(account, "name")
+	delete(account, "annotations")
+	if len(desired.annotations) > 0 {
+		if err := unstructured.SetNestedStringMap(account, desired.annotations, "annotations"); err != nil {
+			return err
+		}
+	}
+	unstructured.RemoveNestedField(object.Object, "spec", "serviceAccountName")
+	if len(account) == 0 {
+		unstructured.RemoveNestedField(object.Object, "spec", "serviceAccount")
+		return nil
+	}
+	return unstructured.SetNestedMap(object.Object, account, "spec", "serviceAccount")
 }
 
 // connectivityPostgresSpec maps a ready Database to spec.storage.postgresql.
