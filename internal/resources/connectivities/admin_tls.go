@@ -29,6 +29,8 @@ const (
 	connectivityAdminCAKey            = "ca.crt"
 	connectivityTLSCARefField         = "caSecretRef"
 	connectivityTLSServingSecretField = "secretName"
+	connectivityAdminAuthField        = "adminAuth"
+	connectivityConnectorsAuthField   = "connectorsAuth"
 	connectivityCASecretPrefix        = "connectivity-ca-"
 )
 
@@ -257,23 +259,64 @@ func verifiedConnectivityAdminCA(caPEM, servingPEM []byte, dnsName string) []byt
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw})
 }
 
-func connectivityTLSFieldsSupported(ctx core.Context) (servingSecret, caRef bool, err error) {
+// connectivitySecurityFields lists the internal TLS and authentication fields
+// that the installed delegated CRD serves. The API server prunes any other
+// field, so writing one would make every reconciliation look like an update.
+type connectivitySecurityFields struct {
+	servingSecret bool
+	caRef         bool
+	internalAuth  bool
+}
+
+// apply requires TLS and JWT authentication on the internal calls of a Stack
+// installation. The serving Secret name is fixed and set from creation, before
+// cert-manager issues the Secret: the Connectivity Operator waits for a missing
+// Secret, whereas it runs Core in plaintext when spec.tls is omitted.
+func (f connectivitySecurityFields) apply(object *unstructured.Unstructured, issuedSecret string) error {
+	if f.internalAuth {
+		for _, field := range []string{connectivityAdminAuthField, connectivityConnectorsAuthField} {
+			if err := unstructured.SetNestedField(object.Object, true, "spec", field); err != nil {
+				return err
+			}
+		}
+	}
+	if f.servingSecret {
+		if err := unstructured.SetNestedField(object.Object, connectivityAdminTLSSecret, "spec", "tls", connectivityTLSServingSecretField); err != nil {
+			return err
+		}
+		unstructured.RemoveNestedField(object.Object, "spec", "tls", connectivityTLSCARefField)
+		return nil
+	}
+	if f.caRef && issuedSecret != "" {
+		return unstructured.SetNestedMap(object.Object, map[string]any{
+			"name": issuedSecret,
+			"key":  connectivityAdminCAKey,
+		}, "spec", "tls", connectivityTLSCARefField)
+	}
+	return nil
+}
+
+func supportedConnectivitySecurityFields(ctx core.Context) (connectivitySecurityFields, error) {
 	crd := &apiextensionsv1.CustomResourceDefinition{}
-	err = ctx.GetAPIReader().Get(ctx, client.ObjectKey{Name: "connectivities." + connectivityGVK.Group}, crd)
+	err := ctx.GetAPIReader().Get(ctx, client.ObjectKey{Name: "connectivities." + connectivityGVK.Group}, crd)
 	if apierrors.IsNotFound(err) {
-		return false, false, nil
+		return connectivitySecurityFields{}, nil
 	}
 	if err != nil {
-		return false, false, fmt.Errorf("read delegated Connectivity CRD: %w", err)
+		return connectivitySecurityFields{}, fmt.Errorf("read delegated Connectivity CRD: %w", err)
 	}
 	for _, version := range crd.Spec.Versions {
 		if version.Name == connectivityGVK.Version && version.Served && version.Schema != nil && version.Schema.OpenAPIV3Schema != nil {
 			spec := version.Schema.OpenAPIV3Schema.Properties["spec"]
 			tls := spec.Properties["tls"]
 			ref := tls.Properties[connectivityTLSCARefField]
-			return tls.Properties[connectivityTLSServingSecretField].Type == "string",
-				ref.Properties["name"].Type == "string" && ref.Properties["key"].Type == "string", nil
+			return connectivitySecurityFields{
+				servingSecret: tls.Properties[connectivityTLSServingSecretField].Type == "string",
+				caRef:         ref.Properties["name"].Type == "string" && ref.Properties["key"].Type == "string",
+				internalAuth: spec.Properties[connectivityAdminAuthField].Type == "boolean" &&
+					spec.Properties[connectivityConnectorsAuthField].Type == "boolean",
+			}, nil
 		}
 	}
-	return false, false, nil
+	return connectivitySecurityFields{}, nil
 }

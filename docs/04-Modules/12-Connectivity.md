@@ -29,16 +29,30 @@ The Operator provisions the delegated resource bound to the stack ledger, and ex
 The tenant API uses the Core image and pull secrets. Use a Connectivity
 Operator that renders Admin, worker and HTTP roles in one Core Deployment.
 
-## Connectivity TLS
+## Internal TLS and authentication
 
 The Stack Operator reconciles a cert-manager issuer, CA and Admin serving
 certificate for each Connectivity installation. The certificate covers
-`connectivity-admin.<stack>.svc.cluster.local`. Install the delegated
-Connectivity CRD and Operator that support `spec.tls.secretName`.
+`connectivity-admin.<stack>.svc.cluster.local`.
 
-After verifying issuance, the Stack Operator sets `spec.tls.secretName` to
-the namespace-local `connectivity-admin-tls` Secret. It contains `tls.crt`,
-`tls.key` and `ca.crt`. Core mounts the serving pair for Admin gRPC and uses
+The Stack Operator always sets these fields on the delegated resource:
+
+| Field | Value | Effect |
+|---|---|---|
+| `spec.tls.secretName` | `connectivity-admin-tls` | TLS on the calls to Core Admin and to connectors |
+| `spec.adminAuth` | `true` | Core Admin requires a JWT |
+| `spec.connectorsAuth` | `true` | Every connector requires a JWT |
+
+They are present from the first creation, before cert-manager issues the
+Secret. The Connectivity Operator waits for the Secret and does not start Core
+in plaintext. Until the certificate is issued and verified, the module reports
+`AdminTLSPending` and its public route stays closed.
+
+Install the delegated Connectivity CRD that serves these fields before this
+Operator. With an older CRD, the Stack Operator omits the fields that the CRD
+does not serve.
+
+The Secret contains `tls.crt`, `tls.key` and `ca.crt`. Core mounts the serving pair for Admin gRPC and uses
 the public CA for managed connector TLS. The Admin client uses the same CA.
 Connector certificates may use the namespaced `connectivity-admin` Issuer
 with their own Service DNS names. The CA signing key remains in the issuer

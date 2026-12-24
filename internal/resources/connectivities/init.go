@@ -331,12 +331,12 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", runtimePending).WithRequeueAfter(connectivityAPIRetryDelay)
 	}
 
-	servingSecretSupported, caRefSupported, err := connectivityTLSFieldsSupported(ctx)
+	securityFields, err := supportedConnectivitySecurityFields(ctx)
 	if err != nil {
 		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSReconcileFailed", err.Error())
 		return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
 	}
-	tlsSecret, err := reconcileConnectivityAdminTLS(ctx, stack.Name, connectivity, servingSecretSupported)
+	tlsSecret, err := reconcileConnectivityAdminTLS(ctx, stack.Name, connectivity, securityFields.servingSecret)
 	if err != nil {
 		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSReconcileFailed", err.Error())
 		return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
@@ -379,18 +379,8 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		if err := applyConnectivityRuntimeConfig(object, runtimeConfig); err != nil {
 			return err
 		}
-		if tlsSecret != "" && servingSecretSupported {
-			if err := unstructured.SetNestedField(object.Object, tlsSecret, "spec", "tls", connectivityTLSServingSecretField); err != nil {
-				return err
-			}
-			unstructured.RemoveNestedField(object.Object, "spec", "tls", connectivityTLSCARefField)
-		} else if tlsSecret != "" && caRefSupported {
-			if err := unstructured.SetNestedMap(object.Object, map[string]any{
-				"name": tlsSecret,
-				"key":  connectivityAdminCAKey,
-			}, "spec", "tls", connectivityTLSCARefField); err != nil {
-				return err
-			}
+		if err := securityFields.apply(object, tlsSecret); err != nil {
+			return err
 		}
 		// Keep key ID and signing seed on the same Ledger-distributed Secret.
 		// Replacing the auth map removes inline and bundle fields from older
@@ -416,6 +406,18 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
 	}
 
+	// Report a missing certificate before the delegated readiness, which stays
+	// false until the Secret named in its specification is usable.
+	if tlsSecret == "" || (!securityFields.servingSecret && !securityFields.caRef) {
+		message := "waiting for cert-manager to issue the Connectivity Admin TLS certificate and CA"
+		if tlsSecret != "" {
+			message = "waiting for the delegated Connectivity CRD to support spec.tls.secretName"
+		}
+		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSPending", message)
+		pending := NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
+		return pendingAfterGatewayRevocation(ctx, connectivity, pending, nil)
+	}
+
 	ready, message := connectivityResourceReady(object)
 	if !ready {
 		if err := revokeGatewayHTTPAPI(ctx, connectivity); err != nil {
@@ -438,16 +440,6 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		}
 		setCondition(connectivity, metav1.ConditionFalse, "ConnectivityAPIPending", message)
 		return NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
-	}
-
-	if tlsSecret == "" || (!servingSecretSupported && !caRefSupported) {
-		message := "waiting for cert-manager to issue the Connectivity Admin TLS certificate and CA"
-		if tlsSecret != "" {
-			message = "waiting for the delegated Connectivity CRD to support spec.tls.secretName"
-		}
-		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSPending", message)
-		pending := NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
-		return pendingAfterGatewayRevocation(ctx, connectivity, pending, nil)
 	}
 
 	// Expose the tenant API only after the combined Core Deployment has
