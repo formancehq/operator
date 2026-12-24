@@ -38,7 +38,7 @@ var (
 	connectivityAdminCertificateGVK = connectivityAdminIssuerGVK.GroupVersion().WithKind("Certificate")
 )
 
-func reconcileConnectivityAdminTLS(ctx core.Context, namespace string, owner *v1beta1.Connectivity, useServingSecret bool) (string, error) {
+func reconcileConnectivityAdminTLS(ctx core.Context, namespace string, owner *v1beta1.Connectivity, useServingSecret bool, additionalDNSNames ...string) (string, error) {
 	const bootstrap = "connectivity-admin-selfsigned"
 	dnsName := connectivityDelegatedName + "-admin." + namespace + ".svc.cluster.local"
 
@@ -59,7 +59,7 @@ func reconcileConnectivityAdminTLS(ctx core.Context, namespace string, owner *v1
 			"issuerRef":   map[string]any{"name": bootstrap, "kind": "Issuer", "group": "cert-manager.io"},
 		}},
 		{connectivityAdminIssuerGVK, connectivityTLSIssuer, map[string]any{"ca": map[string]any{"secretName": connectivityAdminCA}}},
-		{connectivityAdminCertificateGVK, connectivityAdminTLSSecret, connectivityServingCertificateSpec(dnsName, connectivityAdminTLSSecret)},
+		{connectivityAdminCertificateGVK, connectivityAdminTLSSecret, connectivityServingCertificateSpec(dnsName, connectivityAdminTLSSecret, additionalDNSNames...)},
 	}
 
 	servingReady := false
@@ -119,10 +119,14 @@ func setConnectivityServingSecretOwner(ctx core.Context, owner *v1beta1.Connecti
 	return ctx.GetClient().Patch(ctx, secret, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 }
 
-func connectivityServingCertificateSpec(dnsName, secretName string) map[string]any {
+func connectivityServingCertificateSpec(dnsName, secretName string, additionalDNSNames ...string) map[string]any {
+	dnsNames := []any{dnsName}
+	for _, name := range additionalDNSNames {
+		dnsNames = append(dnsNames, name)
+	}
 	return map[string]any{
 		"commonName":  dnsName,
-		"dnsNames":    []any{dnsName},
+		"dnsNames":    dnsNames,
 		"secretName":  secretName,
 		"duration":    "2160h",
 		"renewBefore": "360h",
@@ -259,7 +263,7 @@ func readConnectivityTLSSecret(ctx core.Context, namespace, name string) (*corev
 	return &secret, nil
 }
 
-func verifiedConnectivityServingCA(caPEM, servingPEM []byte, dnsName string) []byte {
+func verifiedConnectivityServingCA(caPEM, servingPEM []byte, dnsName string, additionalDNSNames ...string) []byte {
 	caBlock, rest := pem.Decode(caPEM)
 	if caBlock == nil || caBlock.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
 		return nil
@@ -283,11 +287,16 @@ func verifiedConnectivityServingCA(caPEM, servingPEM []byte, dnsName string) []b
 	if _, err := serving.Verify(x509.VerifyOptions{DNSName: dnsName, Roots: roots}); err != nil {
 		return nil
 	}
+	for _, name := range additionalDNSNames {
+		if err := serving.VerifyHostname(name); err != nil {
+			return nil
+		}
+	}
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw})
 }
 
 type connectivityTLSFields struct {
-	adminSecret, caRef, apiSecret bool
+	adminSecret, caRef bool
 }
 
 func connectivityTLSFieldsSupported(ctx core.Context) (connectivityTLSFields, error) {
@@ -304,11 +313,9 @@ func connectivityTLSFieldsSupported(ctx core.Context) (connectivityTLSFields, er
 			spec := version.Schema.OpenAPIV3Schema.Properties["spec"]
 			tls := spec.Properties["tls"]
 			ref := tls.Properties[connectivityTLSCARefField]
-			apiTLS := spec.Properties["api"].Properties["tls"]
 			return connectivityTLSFields{
 				adminSecret: tls.Properties[connectivityTLSServingSecretField].Type == "string",
 				caRef:       ref.Properties["name"].Type == "string" && ref.Properties["key"].Type == "string",
-				apiSecret:   apiTLS.Properties[connectivityTLSServingSecretField].Type == "string",
 			}, nil
 		}
 	}

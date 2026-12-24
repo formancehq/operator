@@ -31,32 +31,26 @@ Operator that renders Admin, worker and HTTP roles in one Core Deployment.
 
 ## Connectivity TLS
 
-The Stack Operator reconciles a cert-manager issuer, CA and Admin serving
-certificate for each Connectivity installation. The certificate covers
-`connectivity-admin.<stack>.svc.cluster.local`. Install the delegated
-Connectivity CRD and Operator that support `spec.tls.secretName`.
+The Stack Operator reconciles a cert-manager issuer, CA and one serving
+certificate for each Connectivity installation. For a delegated CRD that
+supports `spec.tls.secretName`, the certificate includes
+`connectivity-admin.<stack>.svc.cluster.local`,
+`connectivity-api.<stack>.svc.cluster.local`, and the configured Gateway
+ingress hosts and aliases. The Gateway ingress continues to present its own
+certificate to external clients.
 
-After verifying issuance, the Stack Operator sets `spec.tls.secretName` to
-the namespace-local `connectivity-admin-tls` Secret. It contains `tls.crt`,
-`tls.key` and `ca.crt`. Core mounts the serving pair for Admin gRPC and uses
-the public CA for managed connector TLS. The Admin client uses the same CA.
-Connector certificates may use the namespaced `connectivity-admin` Issuer
-with their own Service DNS names. The CA signing key remains in the issuer
-Secret.
+The Stack Operator sets `spec.tls.secretName` to the namespace-local
+`connectivity-admin-tls` Secret containing `tls.crt`, `tls.key` and
+`ca.crt`. Core uses the serving pair for Admin gRPC and the tenant API on
+port 8080. Gateway verifies the Core backend using the API Service DNS name
+and an immutable Secret containing only the public CA. Connector certificates
+can use the namespaced `connectivity-admin` Issuer with their own Service DNS
+names. The CA signing key stays in the issuer Secret.
 
-With a delegated Connectivity CRD that supports `spec.api.tls.secretName`,
-the Stack Operator issues a separate serving certificate for
-`connectivity-api.<stack>.svc.cluster.local` using the same per-stack issuer.
-Core serves HTTPS on the existing tenant API Service port 8080. Gateway verifies
-the certificate against an immutable Secret containing only the public CA and
-uses the Service DNS name for TLS verification. The API serving key stays in
-the `connectivity-api-tls-serving` Secret used by Core.
-
-Install the TLS-capable Connectivity Operator, Core image, and delegated CRD
-to enable the backend TLS connection. When the Stack Operator detects the new
-CRD field, it revokes any plaintext Gateway route and waits for certificate
-issuance and for the HTTPS Deployment and Service to converge before publishing
-the verified route. If issuance stalls, check the `connectivity-api-tls-serving`
+Upgrade the delegated Connectivity Operator and Core together with the Stack
+Operator. With the serving Secret contract, the Stack Operator removes the
+plaintext route and waits for issuance and the HTTPS rollout before publishing
+the verified route. If issuance stalls, check the `connectivity-admin-tls`
 Certificate and the `connectivity-admin` Issuer in the stack namespace.
 
 ## PostgreSQL storage (optional)

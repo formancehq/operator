@@ -246,7 +246,7 @@ func newConnectivityAdminTLSSecrets(t *testing.T, namespace string) (*corev1.Sec
 	return caSecret, newConnectivityTestLeaf(t, caSecret, connectivityAdminTLSSecret, connectivityDelegatedName+"-admin."+namespace+".svc.cluster.local")
 }
 
-func newConnectivityTestLeaf(t *testing.T, caSecret *corev1.Secret, name, dnsName string) *corev1.Secret {
+func newConnectivityTestLeaf(t *testing.T, caSecret *corev1.Secret, name string, dnsNames ...string) *corev1.Secret {
 	t.Helper()
 	caCertBlock, _ := pem.Decode(caSecret.Data[corev1.TLSCertKey])
 	ca, err := x509.ParseCertificate(caCertBlock.Bytes)
@@ -266,7 +266,7 @@ func newConnectivityTestLeaf(t *testing.T, caSecret *corev1.Secret, name, dnsNam
 		SerialNumber: big.NewInt(2),
 		NotBefore:    ca.NotBefore,
 		NotAfter:     ca.NotAfter,
-		DNSNames:     []string{dnsName},
+		DNSNames:     dnsNames,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	servingDER, err := x509.CreateCertificate(rand.Reader, serving, ca, &servingKey.PublicKey, caKey)
