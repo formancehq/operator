@@ -320,17 +320,26 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		return NewPendingError().WithMessage("%s", message)
 	}
 
-	// Optional PostgreSQL store: only stacks resolving postgres.connectivity.uri
-	// get a Database and spec.storage. Core migrates its schema itself, so no
-	// migration Job is rendered.
-	storage, storagePending, err := resolveConnectivityStorage(ctx, stack, connectivity)
+	// Project PostgreSQL storage and its optional IAM role to Core.
+	runtimeConfig, runtimePending, err := resolveConnectivityRuntimeConfig(ctx, stack, connectivity)
 	if err != nil {
 		setCondition(connectivity, metav1.ConditionFalse, "StorageResolveFailed", err.Error())
 		return err
 	}
-	if storagePending != "" {
-		setCondition(connectivity, metav1.ConditionFalse, "StoragePending", storagePending)
-		return NewPendingError().WithMessage("%s", storagePending)
+	if runtimePending != "" {
+		setCondition(connectivity, metav1.ConditionFalse, "StoragePending", runtimePending)
+		return NewPendingError().WithMessage("%s", runtimePending).WithRequeueAfter(connectivityAPIRetryDelay)
+	}
+
+	securityFields, err := supportedConnectivitySecurityFields(ctx)
+	if err != nil {
+		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSReconcileFailed", err.Error())
+		return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
+	}
+	tlsSecret, err := reconcileConnectivityAdminTLS(ctx, stack.Name, connectivity, securityFields.servingSecret)
+	if err != nil {
+		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSReconcileFailed", err.Error())
+		return errors.Join(err, revokeGatewayHTTPAPI(ctx, connectivity))
 	}
 
 	object := &unstructured.Unstructured{}
@@ -367,7 +376,10 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		if err := applyConnectivityMonitoring(object, monitoringConfiguration); err != nil {
 			return err
 		}
-		if err := applyConnectivityStorage(object, storage); err != nil {
+		if err := applyConnectivityRuntimeConfig(object, runtimeConfig); err != nil {
+			return err
+		}
+		if err := securityFields.apply(object, tlsSecret); err != nil {
 			return err
 		}
 		// Keep key ID and signing seed on the same Ledger-distributed Secret.
@@ -392,6 +404,18 @@ func Reconcile(ctx Context, stack *v1beta1.Stack, connectivity *v1beta1.Connecti
 		}
 		setCondition(connectivity, metav1.ConditionFalse, "ConnectivityPending", message)
 		return NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
+	}
+
+	// Report a missing certificate before the delegated readiness, which stays
+	// false until the Secret named in its specification is usable.
+	if tlsSecret == "" || (!securityFields.servingSecret && !securityFields.caRef) {
+		message := "waiting for cert-manager to issue the Connectivity Admin TLS certificate and CA"
+		if tlsSecret != "" {
+			message = "waiting for the delegated Connectivity CRD to support spec.tls.secretName"
+		}
+		setCondition(connectivity, metav1.ConditionFalse, "AdminTLSPending", message)
+		pending := NewPendingError().WithMessage("%s", message).WithRequeueAfter(connectivityAPIRetryDelay)
+		return pendingAfterGatewayRevocation(ctx, connectivity, pending, nil)
 	}
 
 	ready, message := connectivityResourceReady(object)
@@ -1326,9 +1350,13 @@ func mapLedgerCredentialsToConnectivity(ctx Context, object client.Object) []rec
 	if !ok {
 		return nil
 	}
+	return mapConnectivityForStack(ctx, stack)
+}
+
+func mapConnectivityForStack(ctx Context, stack string) []reconcile.Request {
 	list := &v1beta1.ConnectivityList{}
 	if err := ctx.GetClient().List(ctx, list, client.MatchingFields{"stack": stack}); err != nil {
-		log.FromContext(ctx).Error(err, "listing Connectivity for ledger Credentials watch", "stack", stack)
+		log.FromContext(ctx).Error(err, "list Connectivity for dependency watch", "stack", stack)
 		return nil
 	}
 	items := make([]*v1beta1.Connectivity, len(list.Items))
@@ -1351,6 +1379,19 @@ func connectivityStackFromCredentials(object client.Object) (string, bool) {
 	return stack, true
 }
 
+func withConnectivityTLSWatches() ReconcilerOption[*v1beta1.Connectivity] {
+	return WithRaw[*v1beta1.Connectivity](func(ctx Context, b *builder.Builder) error {
+		b.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, object client.Object) []reconcile.Request {
+			name := object.GetName()
+			if name != connectivityAdminCA && name != connectivityAdminTLSSecret && !strings.HasPrefix(name, connectivityCASecretPrefix) {
+				return nil
+			}
+			return mapConnectivityForStack(ctx, object.GetNamespace())
+		}), builder.OnlyMetadata)
+		return nil
+	})
+}
+
 func connectivityReconcilerOptions() []ReconcilerOption[*v1beta1.Connectivity] {
 	return []ReconcilerOption[*v1beta1.Connectivity]{
 		WithFinalizer[*v1beta1.Connectivity]("delete-ledger-credentials", deleteLedgerCredentials),
@@ -1359,6 +1400,7 @@ func connectivityReconcilerOptions() []ReconcilerOption[*v1beta1.Connectivity] {
 		WithOwn[*v1beta1.Connectivity](&v1beta1.ResourceReference{}),
 		withConnectivityClusterWatch(),
 		withLedgerCredentialsWatch(),
+		withConnectivityTLSWatches(),
 		WithWatchSettings[*v1beta1.Connectivity](),
 		WithUnsatisfiedRequirementsHandler(handleUnsatisfiedLedgerRequirement),
 		WithWatchDependency[*v1beta1.Connectivity](&v1beta1.Auth{}),

@@ -81,8 +81,10 @@ func createOrUpdateV3TLSResources(ctx core.Context, stack *v1beta1.Stack, ledger
 		return ready, message, "", err
 	}
 
+	// The certificate event can arrive before the Secret informer sees the
+	// issued Secret. Read it directly so that event can complete reconciliation.
 	secret := &corev1.Secret{}
-	err = ctx.GetClient().Get(ctx, types.NamespacedName{Namespace: stack.Name, Name: ledgerV3TLSName(stack.Name)}, secret)
+	err = ctx.GetAPIReader().Get(ctx, types.NamespacedName{Namespace: stack.Name, Name: ledgerV3TLSName(stack.Name)}, secret)
 	if apierrors.IsNotFound(err) {
 		return false, fmt.Sprintf("TLS Secret %s/%s does not exist", stack.Name, ledgerV3TLSName(stack.Name)), "", nil
 	}
