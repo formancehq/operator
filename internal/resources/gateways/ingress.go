@@ -50,7 +50,11 @@ func withLabels(ctx core.Context, stack *v1beta1.Stack, owner client.Object) cor
 	}
 }
 
-func getAllHosts(ctx core.Context, gateway *v1beta1.Gateway) ([]string, error) {
+// IngressHosts returns the DNS names configured for the Gateway ingress.
+func IngressHosts(ctx core.Context, gateway *v1beta1.Gateway) ([]string, error) {
+	if gateway.Spec.Ingress == nil {
+		return nil, nil
+	}
 	settingsHosts, err := settings.GetTrimmedStringSlice(ctx, gateway.Spec.Stack, "gateway", "ingress", "hosts")
 	if err != nil {
 		return nil, err
@@ -150,7 +154,7 @@ func createIngress(ctx core.Context, stack *v1beta1.Stack,
 		return core.DeleteIfExists[*v1.Ingress](ctx, name)
 	}
 
-	hosts, err := getAllHosts(ctx, gateway)
+	hosts, err := IngressHosts(ctx, gateway)
 	if err != nil {
 		return err
 	}

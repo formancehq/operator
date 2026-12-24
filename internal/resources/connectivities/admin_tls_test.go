@@ -227,10 +227,6 @@ func newConnectivityAdminTLSSecrets(t *testing.T, namespace string) (*corev1.Sec
 	if err != nil {
 		t.Fatal(err)
 	}
-	servingKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
 	validFrom := time.Date(1980, time.January, 1, 0, 0, 0, 0, time.UTC)
 	validUntil := time.Date(2120, time.January, 1, 0, 0, 0, 0, time.UTC)
 	ca := &x509.Certificate{
@@ -242,30 +238,56 @@ func newConnectivityAdminTLSSecrets(t *testing.T, namespace string) (*corev1.Sec
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageCertSign,
 	}
-	serving := &x509.Certificate{
-		SerialNumber: big.NewInt(2),
-		NotBefore:    validFrom,
-		NotAfter:     validUntil,
-		DNSNames:     []string{connectivityDelegatedName + "-admin." + namespace + ".svc.cluster.local"},
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
 	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
 	if err != nil {
 		t.Fatal(err)
+	}
+	caSecret := newConnectivityTestTLSSecret(t, namespace, connectivityAdminCA, caDER, caKey)
+	return caSecret, newConnectivityTestLeaf(t, caSecret, connectivityAdminTLSSecret, connectivityDelegatedName+"-admin."+namespace+".svc.cluster.local")
+}
+
+func newConnectivityTestLeaf(t *testing.T, caSecret *corev1.Secret, name string, dnsNames ...string) *corev1.Secret {
+	t.Helper()
+	caCertBlock, _ := pem.Decode(caSecret.Data[corev1.TLSCertKey])
+	ca, err := x509.ParseCertificate(caCertBlock.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caKeyBlock, _ := pem.Decode(caSecret.Data[corev1.TLSPrivateKeyKey])
+	caKey, err := x509.ParseECPrivateKey(caKeyBlock.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	servingKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serving := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		NotBefore:    ca.NotBefore,
+		NotAfter:     ca.NotAfter,
+		DNSNames:     dnsNames,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	servingDER, err := x509.CreateCertificate(rand.Reader, serving, ca, &servingKey.PublicKey, caKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	newSecret := func(name string, certificateDER []byte) *corev1.Secret {
-		return &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
-			Type:       corev1.SecretTypeTLS,
-			Data: map[string][]byte{
-				corev1.TLSCertKey:       pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificateDER}),
-				corev1.TLSPrivateKeyKey: {1},
-			},
-		}
+	return newConnectivityTestTLSSecret(t, caSecret.Namespace, name, servingDER, servingKey)
+}
+
+func newConnectivityTestTLSSecret(t *testing.T, namespace, name string, certificateDER []byte, key *ecdsa.PrivateKey) *corev1.Secret {
+	t.Helper()
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return newSecret(connectivityAdminCA, caDER), newSecret(connectivityAdminTLSSecret, servingDER)
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+		Type:       corev1.SecretTypeTLS,
+		Data: map[string][]byte{
+			corev1.TLSCertKey:       pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificateDER}),
+			corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
+		},
+	}
 }

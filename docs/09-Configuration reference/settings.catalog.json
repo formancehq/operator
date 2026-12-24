@@ -337,14 +337,14 @@
       "key": "gateway.ingress.class",
       "valueType": "string",
       "sources": [
-        "internal/resources/gateways/ingress.go:93"
+        "internal/resources/gateways/ingress.go:97"
       ]
     },
     {
       "key": "gateway.ingress.hosts",
       "valueType": "string[]",
       "sources": [
-        "internal/resources/gateways/ingress.go:54"
+        "internal/resources/gateways/ingress.go:58"
       ]
     },
     {
@@ -358,7 +358,7 @@
       "key": "gateway.ingress.tls.enabled",
       "valueType": "bool",
       "sources": [
-        "internal/resources/gateways/ingress.go:70"
+        "internal/resources/gateways/ingress.go:74"
       ]
     },
     {
